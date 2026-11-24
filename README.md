@@ -1,0 +1,325 @@
+# BACLET SDK
+
+**Identity and user infrastructure for modern applications — in one typed, framework-agnostic client.**
+
+`@baclet/sdk` is the official TypeScript/JavaScript client for BACLET. It gives your app a single, predictable interface for authentication, sessions, token refresh, OAuth redirects, and account recovery across browsers and server runtimes.
+
+- **Typed by default** — complete TypeScript definitions ship with the package.
+- **Framework agnostic** — use it with React, Next.js, Vue, Svelte, or plain JavaScript.
+- **Session-aware** — access tokens, refresh tokens, and user state are managed for you.
+- **Portable storage** — browser `localStorage` by default, in-memory fallback everywhere else.
+- **Small surface area** — one client, one `auth` namespace, no lock-in.
+
+---
+
+## Installation
+
+```bash
+npm install @baclet/sdk
+```
+
+Requires Node.js 18+ or a modern browser with `fetch` support.
+
+### Where to get your keys
+
+Open the dashboard, choose a workspace, then go to **Projects → your project → API Keys**. You can also use **API Keys** in the workspace sidebar and select **Manage keys** beside the project.
+
+- **API URL** → use as `apiUrl`
+- **Publishable key** → use as `publishableKey`; safe for client code
+- **Secret key** → server-only; shown in full only when created or rotated
+
+---
+
+## Quickstart
+
+### 1. Initialize once
+
+```ts
+import { initializeBaclet, getAuth } from "@baclet/sdk";
+
+export const baclet = initializeBaclet({
+  apiUrl: process.env.BACLET_API_URL!,
+  publishableKey: process.env.BACLET_PUBLISHABLE_KEY!,
+});
+
+export const auth = getAuth(baclet);
+```
+
+`initializeBaclet()` is idempotent. Calling it again with the same name and credentials returns the existing client. Calling it with different credentials throws a `BacletError` with status `409`.
+
+The client derives your project ID from the publishable key (`pb_<uuid>_...`), so there is no separate project ID to configure.
+
+### 2. Sign a user in
+
+```ts
+const session = await auth.signIn({
+  email: "ada@example.com",
+  password: "correct-horse-battery-staple",
+});
+
+console.log(session.user.display_name);
+```
+
+A successful sign-in persists the session and notifies every `onAuthStateChanged` listener.
+
+### 3. Read the current session
+
+```ts
+const session = await auth.getSession();
+
+if (session) {
+  console.log("Signed in as", session.user.email ?? session.user.id);
+} else {
+  console.log("No active session");
+}
+```
+
+`getSession()` validates the stored access token against `/me`. If the token is expired and `autoRefresh` is enabled, it refreshes the session automatically before giving up.
+
+---
+
+## Configuration
+
+### `initializeBaclet(config, name?)`
+
+Registers a named client in the SDK registry. Defaults to `"DEFAULT"`.
+
+```ts
+const baclet = initializeBaclet(config, "MARKETING_SITE");
+const auth = getAuth(getBaclet("MARKETING_SITE"));
+```
+
+### `createBacletClient(options)`
+
+Creates an isolated client without registering it. Useful for servers, tests, and multi-project processes.
+
+```ts
+import { createBacletClient } from "@baclet/sdk";
+
+const baclet = createBacletClient({
+  apiUrl: process.env.BACLET_API_URL!,
+  publishableKey: process.env.BACLET_PUBLISHABLE_KEY!,
+  storage: null,
+  autoRefresh: false,
+});
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `apiUrl` | `string` | required | Base BACLET API URL. `https://` is added when omitted; a trailing `/v1` is removed automatically. |
+| `publishableKey` | `string` | required | Your project publishable key. Safe to use in browser bundles. |
+| `secretKey` | `string` | `undefined` | Optional server-side key. Validated when provided; omit it from browser code. |
+| `storage` | `StorageLike \| null` | `localStorage`, or memory | Custom key/value store. Pass `null` to force in-memory storage. |
+| `autoRefresh` | `boolean` | `true` | Refresh the session automatically when `getSession()` sees an expired access token. |
+| `fetch` | `typeof fetch` | `globalThis.fetch` | Custom fetch implementation for non-standard runtimes. |
+
+A `StorageLike` object only needs `getItem`, `setItem`, and `removeItem`.
+
+---
+
+## Authentication
+
+All methods are available on `baclet.auth` and directly on the client.
+
+### Email and password
+
+```ts
+const session = await auth.signUp({
+  fullName: "Ada Lovelace",
+  email: "ada@example.com",
+  password: "correct-horse-battery-staple",
+});
+
+await auth.signIn({ email: "ada@example.com", password: "correct-horse-battery-staple" });
+```
+
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `signUp(input)` | `BacletSession` | Creates the account and signs it in immediately. |
+| `signIn(input)` | `BacletSession` | Exchanges credentials for a session. |
+| `signInAnonymously()` | `BacletSession` | Creates a guest session. |
+| `signOut()` | `void` | Revokes the server-side session when possible, then clears local state. |
+| `signOutWithTokens(accessToken, refreshToken?)` | `{ message }` | Server-side sign-out for explicit tokens. |
+
+### Account verification and recovery
+
+```ts
+await auth.resendVerification("ada@example.com");
+await auth.verifyEmail(tokenFromEmail);
+
+await auth.forgotPassword("ada@example.com");
+await auth.resetPassword(tokenFromEmail, "a-new-strong-password");
+```
+
+| Method | Returns |
+| --- | --- |
+| `verifyEmail(token)` | `{ message }` |
+| `resendVerification(email)` | `{ message }` |
+| `forgotPassword(email)` | `{ message }` |
+| `resetPassword(token, password)` | `{ message }` |
+
+### Google sign-in
+
+```ts
+// Redirect the browser to Google and return the generated URL.
+const url = await auth.signInWithGoogle({
+  redirectTo: "/dashboard",
+});
+```
+
+On your callback page:
+
+```ts
+const session = await auth.handleOAuthRedirect();
+```
+
+`handleOAuthRedirect()` reads tokens from the URL fragment, clears the fragment from browser history, persists the session, and returns it. If the provider reports an error, it clears local session state and throws a `BacletError`.
+
+Use `getGoogleAuthorizationURL()` when you want to handle navigation yourself:
+
+```ts
+const url = await auth.getGoogleAuthorizationURL({ redirectTo: "/dashboard" });
+window.location.assign(url);
+```
+
+Pass `redirect: false` to `signInWithGoogle()` to receive the URL without navigating.
+
+---
+
+## Sessions and state
+
+### Session methods
+
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `getSession()` | `BacletSession \| null` | Validates stored tokens; refreshes on `401` when enabled. |
+| `refreshSession(refreshToken?)` | `BacletSession` | Uses the stored refresh token when none is passed. |
+| `getUser()` | `BacletUser \| null` | Convenience wrapper around `getSession()`. |
+| `getUserByToken(accessToken)` | `BacletUser` | Looks up a user for an explicitly supplied token. |
+| `capabilities()` | `AuthCapabilities` | Returns enabled providers and auth setup status. |
+
+### React example
+
+```tsx
+"use client";
+
+import { useEffect, useState } from "react";
+import { getAuth, type BacletSession } from "@baclet/sdk";
+
+const auth = getAuth();
+
+export function AuthBoundary() {
+  const [session, setSession] = useState<BacletSession | null>(null);
+
+  useEffect(() => {
+    void auth.getSession().then(setSession);
+    return auth.onAuthStateChanged(setSession);
+  }, []);
+
+  if (!session) return <SignInButton />;
+
+  return <span>Welcome, {session.user.display_name}</span>;
+}
+```
+
+`onAuthStateChanged()` returns an unsubscribe function. It emits on local session writes and clears.
+
+### Server-side example
+
+```ts
+import { createBacletClient } from "@baclet/sdk";
+
+const baclet = createBacletClient({
+  apiUrl: process.env.BACLET_API_URL!,
+  publishableKey: process.env.BACLET_PUBLISHABLE_KEY!,
+  storage: null,
+});
+
+export async function getCurrentUser(accessToken: string) {
+  return baclet.auth.getUserByToken(accessToken);
+}
+```
+
+Passing `storage: null` prevents server processes from sharing session state through a global memory store.
+
+---
+
+## Errors
+
+Every non-2xx response becomes a `BacletError` with a numeric `status` and the parsed response body in `details`.
+
+```ts
+import { BacletError } from "@baclet/sdk";
+
+try {
+  await auth.signIn({ email, password });
+} catch (error) {
+  if (error instanceof BacletError) {
+    console.error(error.status, error.message, error.details);
+  } else {
+    throw error;
+  }
+}
+```
+
+Common statuses include `400` for invalid configuration or input, `401` for expired or missing credentials, `404` for an unregistered named client, and `409` for conflicting initialization.
+
+---
+
+## API surface
+
+```ts
+import Baclet, {
+  BacletClient,
+  BacletError,
+  createBacletClient,
+  getAuth,
+  getBaclet,
+  initializeBaclet,
+} from "@baclet/sdk";
+
+import type {
+  AuthCapabilities,
+  AuthStateListener,
+  BacletClientOptions,
+  BacletConfig,
+  BacletSession,
+  BacletTokens,
+  BacletUser,
+  GoogleSignInOptions,
+  SignInInput,
+  SignUpInput,
+  StorageLike,
+} from "@baclet/sdk";
+```
+
+`Baclet` is an alias for `BacletClient`. The class is also the default export.
+
+---
+
+## Security notes
+
+- Use `publishableKey` in client applications. It is designed to be public.
+- Do not bundle `secretKey` into browser code.
+- Sessions are stored under `baclet:<project-id>:tokens` and `baclet:<project-id>:user`.
+- Provide a custom `storage` implementation when your environment needs encrypted, persisted, or scoped storage.
+- Always call `handleOAuthRedirect()` before rendering protected UI on your OAuth callback route.
+
+---
+
+## Development
+
+```bash
+npm install
+npm run build
+npm run typecheck
+npm test
+```
+
+`npm test` rebuilds `dist` before running the Node test suite.
+
+---
+
+## BACLET
+
+BACLET is built for teams that want production-grade user infrastructure without assembling it from scratch. This SDK is the client layer: small, typed, and designed to stay out of your way as your application grows.
