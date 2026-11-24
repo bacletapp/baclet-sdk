@@ -186,6 +186,35 @@ Pass `redirect: false` to `signInWithGoogle()` to receive the URL without naviga
 
 ---
 
+## Storage
+
+Storage uses the same `BacletClient` instance. The project must have an active storage connection and a bucket configured in the dashboard.
+
+```ts
+const object = await client.storage.upload({
+  bucket: "app-bucket",
+  key: `users/${user.id}/avatar.png`,
+  file: avatarFile,
+  contentType: "image/png",
+  visibility: "private",
+});
+
+const { url } = await client.storage.download({
+  bucket: "app-bucket",
+  key: object.key,
+  expiresIn: 900,
+});
+
+const objects = await client.storage.list({ bucket: "app-bucket", prefix: `users/${user.id}/` });
+await client.storage.remove({ bucket: "app-bucket", key: object.key });
+```
+
+`upload()` requests a short-lived provider URL from BACLET, sends the file bytes directly to the provider, then records the object metadata. File bytes never pass through the BACLET API.
+
+Available methods: `upload()`, `download()`, `signedURL()`, `info()`, `list()`, `remove()`, `copy()`, and `move()`.
+
+---
+
 ## Sessions and state
 
 ### Session methods
@@ -286,10 +315,15 @@ import type {
   BacletSession,
   BacletTokens,
   BacletUser,
+  BacletStorage,
   GoogleSignInOptions,
   SignInInput,
   SignUpInput,
+  StorageDownload,
   StorageLike,
+  StorageObject,
+  StorageObjectInput,
+  StorageUploadInput,
 } from "@baclet/sdk";
 ```
 

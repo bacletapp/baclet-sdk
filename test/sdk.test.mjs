@@ -125,3 +125,79 @@ test("initializeBaclet registers a default app and getAuth returns its auth serv
   assert.throws(() => new BacletClient({ apiUrl: "", publishableKey }));
   assert.equal(new BacletClient({ apiUrl: "https://api.baclet.app/v1/", publishableKey }).apiUrl, "https://api.baclet.app");
 });
+
+test("storage.upload requests a signed upload and completes it", async () => {
+  const calls = [];
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storage,
+    fetch: async (url, init) => {
+      const target = String(url);
+      calls.push({ target, init });
+      if (target.endsWith("/storage/uploads")) {
+        return jsonResponse({
+          upload_url: "https://upload.example/presigned",
+          method: "PUT",
+          token: "upload-token",
+          bucket: "app-bucket",
+          key: "images/avatar.png",
+          visibility: "private",
+          expires_at: "2026-01-01T00:15:00Z",
+        }, 201);
+      }
+      if (target === "https://upload.example/presigned") return new Response(null, { status: 200 });
+      if (target.endsWith("/storage/uploads/complete")) {
+        return jsonResponse({
+          key: "images/avatar.png",
+          size_bytes: 5,
+          content_type: "image/png",
+          visibility: "private",
+        });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    },
+  });
+
+  const object = await client.storage.upload({
+    bucket: "app-bucket",
+    key: "images/avatar.png",
+    file: new Blob(["hello"], { type: "image/png" }),
+    visibility: "private",
+  });
+
+  assert.equal(object.key, "images/avatar.png");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer access-token");
+  assert.equal(calls[0].init.headers["X-Baclet-Publishable-Key"], publishableKey);
+  assert.equal(calls[1].init.method, "PUT");
+  assert.equal(JSON.parse(calls[2].init.body).token, "upload-token");
+});
+
+test("storage.download returns a signed URL and sends the user token", async () => {
+  const calls = [];
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storage,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return jsonResponse({
+        url: "https://cdn.example/signed",
+        method: "GET",
+        expires_at: "2026-01-01T00:15:00Z",
+      });
+    },
+  });
+
+  const signed = await client.storage.signedURL({ bucket: "app-bucket", key: "images/avatar.png", expiresIn: 900 });
+
+  assert.equal(signed, "https://cdn.example/signed");
+  assert.match(calls[0].url, /bucket=app-bucket/);
+  assert.match(calls[0].url, /expires_in=900/);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer access-token");
+});

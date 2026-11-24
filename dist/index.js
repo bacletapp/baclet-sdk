@@ -102,13 +102,14 @@ export class BacletClient {
     publishableKey;
     secretKey;
     projectID;
-    storage;
+    tokenStorage;
     fetchImpl;
     autoRefresh;
     tokensKey;
     userKey;
     listeners = new Set();
     authService;
+    storageService;
     constructor(options) {
         if (!options.publishableKey) {
             throw new BacletError("A BACLET publishable key is required.", 400);
@@ -118,7 +119,7 @@ export class BacletClient {
         this.publishableKey = options.publishableKey;
         this.secretKey = options.secretKey;
         this.projectID = projectIDFromKey(options.publishableKey);
-        this.storage = resolveStorage(options.storage);
+        this.tokenStorage = resolveStorage(options.storage);
         this.fetchImpl = (options.fetch ?? globalThis.fetch).bind(globalThis);
         if (typeof this.fetchImpl !== "function") {
             throw new BacletError("This runtime does not provide fetch; pass options.fetch.", 500);
@@ -127,9 +128,13 @@ export class BacletClient {
         this.tokensKey = `baclet:${this.projectID}:tokens`;
         this.userKey = `baclet:${this.projectID}:user`;
         this.authService = this.createAuthService();
+        this.storageService = this.createStorageService();
     }
     get auth() {
         return this.authService;
+    }
+    get storage() {
+        return this.storageService;
     }
     createAuthService() {
         return {
@@ -151,6 +156,78 @@ export class BacletClient {
             signOutWithTokens: (accessToken, refreshToken) => this.signOutWithTokens(accessToken, refreshToken),
             getUserByToken: (accessToken) => this.getUserByToken(accessToken),
             onAuthStateChanged: (listener) => this.onAuthStateChanged(listener),
+        };
+    }
+    createStorageService() {
+        const path = (suffix) => `/v1/projects/${this.projectID}/storage${suffix}`;
+        const objectQuery = (input) => {
+            const query = new URLSearchParams({ bucket: input.bucket, key: input.key });
+            if (input.expiresIn)
+                query.set("expires_in", String(input.expiresIn));
+            return `?${query.toString()}`;
+        };
+        return {
+            upload: async (input) => {
+                const upload = await this.storageRequest(path("/uploads"), {
+                    method: "POST",
+                    body: {
+                        bucket: input.bucket,
+                        key: input.key,
+                        size_bytes: input.sizeBytes ?? input.file.size,
+                        content_type: input.contentType ?? input.file.type,
+                        visibility: input.visibility ?? "private",
+                    },
+                });
+                let response;
+                if (upload.fields) {
+                    const form = new FormData();
+                    for (const [key, value] of Object.entries(upload.fields))
+                        form.append(key, value);
+                    form.append("file", input.file, input.fileName ?? "upload.bin");
+                    response = await this.fetchImpl(upload.upload_url, { method: upload.method, body: form });
+                }
+                else {
+                    const headers = { ...(upload.headers ?? {}) };
+                    response = await this.fetchImpl(upload.upload_url, {
+                        method: upload.method,
+                        headers,
+                        body: input.file,
+                    });
+                }
+                if (!response.ok)
+                    await this.throwResponseError(response);
+                const object = await this.storageRequest(path("/uploads/complete"), {
+                    method: "POST",
+                    body: { token: upload.token },
+                });
+                return object;
+            },
+            download: (input) => this.storageRequest(path(`/objects${objectQuery(input)}`)),
+            signedURL: async (input) => {
+                const result = await this.storageRequest(path(`/objects${objectQuery(input)}`));
+                return result.url;
+            },
+            info: (input) => this.storageRequest(path(`/objects/info${objectQuery(input)}`)),
+            list: async (input) => {
+                const query = new URLSearchParams({ bucket: input.bucket });
+                if (input.prefix)
+                    query.set("prefix", input.prefix);
+                if (input.limit)
+                    query.set("limit", String(input.limit));
+                const result = await this.storageRequest(path(`/objects/list?${query.toString()}`));
+                return result.objects;
+            },
+            remove: async (input) => {
+                await this.storageRequest(path(`/objects${objectQuery(input)}`), { method: "DELETE" });
+            },
+            copy: (input) => this.storageRequest(path("/objects/copy"), {
+                method: "POST",
+                body: { bucket: input.bucket, from: input.from, to: input.to },
+            }),
+            move: (input) => this.storageRequest(path("/objects/move"), {
+                method: "POST",
+                body: { bucket: input.bucket, from: input.from, to: input.to },
+            }),
         };
     }
     capabilities() {
@@ -219,7 +296,7 @@ export class BacletClient {
             this.clearSession();
             throw new BacletError("OAuth response did not include tokens.", 400);
         }
-        this.storage.setItem(this.tokensKey, JSON.stringify(tokens));
+        this.tokenStorage.setItem(this.tokensKey, JSON.stringify(tokens));
         const session = await this.getSession();
         if (!session) {
             throw new BacletError("OAuth sign-in could not load the user.", 401);
@@ -333,6 +410,10 @@ export class BacletClient {
             accessToken,
         }).then((result) => result.user);
     }
+    storageRequest(path, options = {}) {
+        const accessToken = options.accessToken ?? this.readTokens()?.access_token;
+        return this.request(path, { ...options, accessToken });
+    }
     async request(path, options = {}) {
         const headers = {
             Accept: "application/json",
@@ -367,22 +448,22 @@ export class BacletClient {
         throw new BacletError(message, response.status, payload);
     }
     readTokens() {
-        const tokens = parseTokens(this.storage.getItem(this.tokensKey));
+        const tokens = parseTokens(this.tokenStorage.getItem(this.tokensKey));
         if (!tokens)
-            this.storage.removeItem(this.tokensKey);
+            this.tokenStorage.removeItem(this.tokensKey);
         return tokens;
     }
     writeSession(session) {
-        this.storage.setItem(this.tokensKey, JSON.stringify(session.tokens));
-        this.storage.setItem(this.userKey, JSON.stringify(session.user));
+        this.tokenStorage.setItem(this.tokensKey, JSON.stringify(session.tokens));
+        this.tokenStorage.setItem(this.userKey, JSON.stringify(session.user));
         this.emit(session);
     }
     applySession(session) {
         this.writeSession(session);
     }
     clearSession() {
-        this.storage.removeItem(this.tokensKey);
-        this.storage.removeItem(this.userKey);
+        this.tokenStorage.removeItem(this.tokensKey);
+        this.tokenStorage.removeItem(this.userKey);
         this.emit(null);
     }
     emit(session) {

@@ -67,6 +67,66 @@ export type AuthStateListener = (session: BacletSession | null) => void;
 type MessageResponse = {
     message: string;
 };
+export interface StorageObject {
+    key: string;
+    size_bytes: number;
+    content_type?: string;
+    etag?: string;
+    visibility: "public" | "private";
+    owner_user_id?: string;
+}
+export interface StorageUploadResult extends StorageObject {
+    upload_url: string;
+    method: string;
+    headers?: Record<string, string>;
+    fields?: Record<string, string>;
+    token: string;
+    expires_at: string;
+    bucket: string;
+}
+export interface StorageDownload {
+    url: string;
+    method: string;
+    headers?: Record<string, string>;
+    expires_at: string;
+}
+export interface StorageUploadInput {
+    bucket: string;
+    key: string;
+    file: Blob;
+    fileName?: string;
+    contentType?: string;
+    visibility?: "public" | "private";
+    sizeBytes?: number;
+}
+export interface StorageObjectInput {
+    bucket: string;
+    key: string;
+}
+export interface StorageListInput {
+    bucket: string;
+    prefix?: string;
+    limit?: number;
+}
+export interface StorageMutationInput {
+    bucket: string;
+    from: string;
+    to: string;
+}
+export interface BacletStorage {
+    upload(input: StorageUploadInput): Promise<StorageObject>;
+    download(input: StorageObjectInput & {
+        expiresIn?: number;
+    }): Promise<StorageDownload>;
+    signedURL(input: StorageObjectInput & {
+        expiresIn?: number;
+    }): Promise<string>;
+    info(input: StorageObjectInput): Promise<StorageObject>;
+    list(input: StorageListInput): Promise<StorageObject[]>;
+    remove(input: StorageObjectInput): Promise<void>;
+    copy(input: StorageMutationInput): Promise<StorageObject>;
+    move(input: StorageMutationInput): Promise<StorageObject>;
+}
 export interface BacletAuth {
     capabilities(): Promise<AuthCapabilities>;
     signUp(input: SignUpInput): Promise<BacletSession>;
@@ -107,16 +167,19 @@ export declare class BacletClient {
     readonly publishableKey: string;
     readonly secretKey?: string;
     readonly projectID: string;
-    private readonly storage;
+    private readonly tokenStorage;
     private readonly fetchImpl;
     private readonly autoRefresh;
     private readonly tokensKey;
     private readonly userKey;
     private readonly listeners;
     private readonly authService;
+    private readonly storageService;
     constructor(options: BacletClientOptions);
     get auth(): BacletAuth;
+    get storage(): BacletStorage;
     private createAuthService;
+    private createStorageService;
     capabilities(): Promise<AuthCapabilities>;
     signUp(input: SignUpInput): Promise<BacletSession>;
     signIn(input: SignInInput): Promise<BacletSession>;
@@ -137,6 +200,7 @@ export declare class BacletClient {
     onAuthStateChanged(listener: AuthStateListener): () => void;
     private authPath;
     private currentUser;
+    private storageRequest;
     private request;
     private throwResponseError;
     private readTokens;
