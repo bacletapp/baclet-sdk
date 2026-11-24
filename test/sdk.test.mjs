@@ -133,6 +133,7 @@ test("storage.upload requests a signed upload and completes it", async () => {
   const client = new BacletClient({
     apiUrl,
     publishableKey,
+    storageBucket: "app-bucket",
     storage,
     fetch: async (url, init) => {
       const target = String(url);
@@ -162,7 +163,6 @@ test("storage.upload requests a signed upload and completes it", async () => {
   });
 
   const object = await client.storage.upload({
-    bucket: "app-bucket",
     key: "images/avatar.png",
     file: new Blob(["hello"], { type: "image/png" }),
     visibility: "private",
@@ -183,6 +183,7 @@ test("storage.download returns a signed URL and sends the user token", async () 
   const client = new BacletClient({
     apiUrl,
     publishableKey,
+    storageBucket: "app-bucket",
     storage,
     fetch: async (url, init) => {
       calls.push({ url: String(url), init });
@@ -194,10 +195,23 @@ test("storage.download returns a signed URL and sends the user token", async () 
     },
   });
 
-  const signed = await client.storage.signedURL({ bucket: "app-bucket", key: "images/avatar.png", expiresIn: 900 });
+  const signed = await client.storage.signedURL({ key: "images/avatar.png", expiresIn: 900 });
 
   assert.equal(signed, "https://cdn.example/signed");
   assert.match(calls[0].url, /bucket=app-bucket/);
   assert.match(calls[0].url, /expires_in=900/);
   assert.equal(calls[0].init.headers.Authorization, "Bearer access-token");
+});
+
+test("storage methods require a configured or explicit bucket", async () => {
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storage: createStorage(),
+    fetch: async () => {
+      throw new Error("Unexpected request");
+    },
+  });
+
+  await assert.rejects(() => client.storage.list({}), /storage bucket is required/);
 });

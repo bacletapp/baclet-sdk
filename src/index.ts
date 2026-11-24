@@ -49,6 +49,7 @@ export interface StorageLike {
 export interface BacletConfig {
   apiUrl: string;
   publishableKey: string;
+  storageBucket?: string;
   secretKey?: string;
 }
 
@@ -117,7 +118,7 @@ export interface StorageDownload {
 }
 
 export interface StorageUploadInput {
-  bucket: string;
+  bucket?: string;
   key: string;
   file: Blob;
   fileName?: string;
@@ -127,18 +128,18 @@ export interface StorageUploadInput {
 }
 
 export interface StorageObjectInput {
-  bucket: string;
+  bucket?: string;
   key: string;
 }
 
 export interface StorageListInput {
-  bucket: string;
+  bucket?: string;
   prefix?: string;
   limit?: number;
 }
 
 export interface StorageMutationInput {
-  bucket: string;
+  bucket?: string;
   from: string;
   to: string;
 }
@@ -283,6 +284,7 @@ export class BacletError extends Error {
 export class BacletClient {
   readonly apiUrl: string;
   readonly publishableKey: string;
+  readonly storageBucket?: string;
   readonly secretKey?: string;
   readonly projectID: string;
 
@@ -302,6 +304,7 @@ export class BacletClient {
     validateSecretKey(options.secretKey);
     this.apiUrl = normalizeAPIURL(options.apiUrl);
     this.publishableKey = options.publishableKey;
+    this.storageBucket = options.storageBucket?.trim() || undefined;
     this.secretKey = options.secretKey;
     this.projectID = projectIDFromKey(options.publishableKey);
     this.tokenStorage = resolveStorage(options.storage);
@@ -349,8 +352,18 @@ export class BacletClient {
 
   private createStorageService(): BacletStorage {
     const path = (suffix: string) => `/v1/projects/${this.projectID}/storage${suffix}`;
+    const bucketFor = (bucket?: string) => {
+      const resolved = bucket?.trim() || this.storageBucket;
+      if (!resolved) {
+        throw new BacletError(
+          "A storage bucket is required. Set storageBucket when initializing BACLET or pass bucket to the storage call.",
+          400,
+        );
+      }
+      return resolved;
+    };
     const objectQuery = (input: StorageObjectInput & { expiresIn?: number }) => {
-      const query = new URLSearchParams({ bucket: input.bucket, key: input.key });
+      const query = new URLSearchParams({ bucket: bucketFor(input.bucket), key: input.key });
       if (input.expiresIn) query.set("expires_in", String(input.expiresIn));
       return `?${query.toString()}`;
     };
@@ -359,7 +372,7 @@ export class BacletClient {
         const upload = await this.storageRequest<StorageUploadResult>(path("/uploads"), {
           method: "POST",
           body: {
-            bucket: input.bucket,
+            bucket: bucketFor(input.bucket),
             key: input.key,
             size_bytes: input.sizeBytes ?? input.file.size,
             content_type: input.contentType ?? input.file.type,
@@ -394,7 +407,7 @@ export class BacletClient {
       },
       info: (input) => this.storageRequest<StorageObject>(path(`/objects/info${objectQuery(input)}`)),
       list: async (input) => {
-        const query = new URLSearchParams({ bucket: input.bucket });
+        const query = new URLSearchParams({ bucket: bucketFor(input.bucket) });
         if (input.prefix) query.set("prefix", input.prefix);
         if (input.limit) query.set("limit", String(input.limit));
         const result = await this.storageRequest<{ objects: StorageObject[] }>(path(`/objects/list?${query.toString()}`));
@@ -405,11 +418,11 @@ export class BacletClient {
       },
       copy: (input) => this.storageRequest<StorageObject>(path("/objects/copy"), {
         method: "POST",
-        body: { bucket: input.bucket, from: input.from, to: input.to },
+        body: { bucket: bucketFor(input.bucket), from: input.from, to: input.to },
       }),
       move: (input) => this.storageRequest<StorageObject>(path("/objects/move"), {
         method: "POST",
-        body: { bucket: input.bucket, from: input.from, to: input.to },
+        body: { bucket: bucketFor(input.bucket), from: input.from, to: input.to },
       }),
     };
   }
@@ -697,6 +710,7 @@ export function initializeBaclet(config: BacletConfig, name = "DEFAULT"): Baclet
     if (
       existing.apiUrl !== normalizeAPIURL(config.apiUrl) ||
       existing.publishableKey !== config.publishableKey ||
+      existing.storageBucket !== config.storageBucket?.trim() ||
       existing.secretKey !== config.secretKey
     ) {
       throw new BacletError(`BACLET app "${name}" already exists with different credentials.`, 409);

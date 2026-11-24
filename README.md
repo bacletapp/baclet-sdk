@@ -27,6 +27,7 @@ Open the dashboard, choose a workspace, then go to **Projects → your project �
 - **API URL** → use as `apiUrl`
 - **Publishable key** → use as `publishableKey`; safe for client code
 - **Secret key** → server-only; shown in full only when created or rotated
+- **Storage bucket** → copy from **Storage** when the project has an active storage connection; use as `storageBucket`
 
 ---
 
@@ -45,7 +46,7 @@ export const baclet = initializeBaclet({
 export const auth = getAuth(baclet);
 ```
 
-`initializeBaclet()` is idempotent. Calling it again with the same name and credentials returns the existing client. Calling it with different credentials throws a `BacletError` with status `409`.
+`initializeBaclet()` is idempotent. Calling it again with the same name, credentials, and storage bucket returns the existing client. Calling it with different settings throws a `BacletError` with status `409`.
 
 The client derives your project ID from the publishable key (`pb_<uuid>_...`), so there is no separate project ID to configure.
 
@@ -108,6 +109,7 @@ const baclet = createBacletClient({
 | --- | --- | --- | --- |
 | `apiUrl` | `string` | required | Base BACLET API URL. `https://` is added when omitted; a trailing `/v1` is removed automatically. |
 | `publishableKey` | `string` | required | Your project publishable key. Safe to use in browser bundles. |
+| `storageBucket` | `string` | `undefined` | Default bucket for storage methods. Required unless a `bucket` is passed per call. |
 | `secretKey` | `string` | `undefined` | Optional server-side key. Validated when provided; omit it from browser code. |
 | `storage` | `StorageLike \| null` | `localStorage`, or memory | Custom key/value store. Pass `null` to force in-memory storage. |
 | `autoRefresh` | `boolean` | `true` | Refresh the session automatically when `getSession()` sees an expired access token. |
@@ -188,28 +190,37 @@ Pass `redirect: false` to `signInWithGoogle()` to receive the URL without naviga
 
 ## Storage
 
-Storage uses the same `BacletClient` instance. The project must have an active storage connection and a bucket configured in the dashboard.
+Firebase shows uploaded objects under **Storage → Files**. BACLET uses the same model: the bucket is the container created during provisioning, and object keys are paths inside that bucket. The bucket is not part of the key.
+
+Initialize the client with the bucket shown in the BACLET dashboard:
+
+```ts
+import { initializeBaclet } from "@baclet/sdk";
+
+const client = initializeBaclet({
+  apiUrl: import.meta.env.VITE_BACLET_API_URL,
+  publishableKey: import.meta.env.VITE_BACLET_PUBLISHABLE_KEY,
+  storageBucket: import.meta.env.VITE_BACLET_STORAGE_BUCKET,
+});
+```
+
+Then pass only object keys and prefixes to storage methods:
 
 ```ts
 const object = await client.storage.upload({
-  bucket: "app-bucket",
   key: `users/${user.id}/avatar.png`,
   file: avatarFile,
   contentType: "image/png",
   visibility: "private",
 });
 
-const { url } = await client.storage.download({
-  bucket: "app-bucket",
-  key: object.key,
-  expiresIn: 900,
-});
+const { url } = await client.storage.download({ key: object.key, expiresIn: 900 });
 
-const objects = await client.storage.list({ bucket: "app-bucket", prefix: `users/${user.id}/` });
-await client.storage.remove({ bucket: "app-bucket", key: object.key });
+const objects = await client.storage.list({ prefix: `users/${user.id}/` });
+await client.storage.remove({ key: object.key });
 ```
 
-`upload()` requests a short-lived provider URL from BACLET, sends the file bytes directly to the provider, then records the object metadata. File bytes never pass through the BACLET API.
+`upload()` requests a short-lived provider URL from BACLET, sends the file bytes directly to the provider, then records the object metadata. File bytes never pass through the BACLET API. You can pass `bucket` to an individual storage call to override the configured bucket.
 
 Available methods: `upload()`, `download()`, `signedURL()`, `info()`, `list()`, `remove()`, `copy()`, and `move()`.
 

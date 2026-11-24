@@ -43,6 +43,7 @@ export interface StorageLike {
 export interface BacletConfig {
     apiUrl: string;
     publishableKey: string;
+    storageBucket?: string;
     secretKey?: string;
 }
 export interface BacletClientOptions extends BacletConfig {
@@ -91,7 +92,7 @@ export interface StorageDownload {
     expires_at: string;
 }
 export interface StorageUploadInput {
-    bucket: string;
+    bucket?: string;
     key: string;
     file: Blob;
     fileName?: string;
@@ -100,16 +101,16 @@ export interface StorageUploadInput {
     sizeBytes?: number;
 }
 export interface StorageObjectInput {
-    bucket: string;
+    bucket?: string;
     key: string;
 }
 export interface StorageListInput {
-    bucket: string;
+    bucket?: string;
     prefix?: string;
     limit?: number;
 }
 export interface StorageMutationInput {
-    bucket: string;
+    bucket?: string;
     from: string;
     to: string;
 }
@@ -165,6 +166,7 @@ export declare class BacletError extends Error {
 export declare class BacletClient {
     readonly apiUrl: string;
     readonly publishableKey: string;
+    readonly storageBucket?: string;
     readonly secretKey?: string;
     readonly projectID: string;
     private readonly tokenStorage;
