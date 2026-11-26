@@ -93,6 +93,132 @@ test("getSession reads the stored token and calls me", async () => {
   assert.equal(calls[0].init.headers.Authorization, "Bearer access-token");
 });
 
+test("getSession returns the cached user without another request", async () => {
+  const calls = [];
+  const storage = createStorage();
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storage,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return jsonResponse({ user, tokens });
+    },
+  });
+
+  await client.auth.signIn({ email: user.email, password: "password123" });
+  calls.length = 0;
+
+  const session = await client.auth.getSession();
+
+  assert.equal(session.user.id, user.id);
+  assert.equal(calls.length, 0);
+});
+
+test("getSession refreshes an expired cached token", async () => {
+  const calls = [];
+  const storage = createStorage();
+  const shortTokens = { ...tokens, expires_in: 0 };
+  const refreshedTokens = { ...tokens, access_token: "new-access-token", refresh_token: "new-refresh-token" };
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storage,
+    fetch: async (url, init) => {
+      const target = String(url);
+      calls.push({ target, init });
+      if (target.endsWith("/login")) return jsonResponse({ user, tokens: shortTokens });
+      if (target.endsWith("/refresh")) return jsonResponse({ user, tokens: refreshedTokens });
+      throw new Error(`Unexpected URL: ${target}`);
+    },
+  });
+
+  await client.auth.signIn({ email: user.email, password: "password123" });
+  calls.length = 0;
+
+  const session = await client.auth.getSession();
+
+  assert.equal(session.tokens.access_token, "new-access-token");
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].target, /\/refresh$/);
+});
+
+test("storage.listPage caches repeated pages and invalidates after mutations", async () => {
+  const calls = [];
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  const object = {
+    key: "images/avatar.png",
+    size_bytes: 5,
+    content_type: "image/png",
+    visibility: "private",
+  };
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storageBucket: "app-bucket",
+    storage,
+    fetch: async (url, init) => {
+      const target = String(url);
+      calls.push({ target, init });
+      if (target.includes("/storage/objects/list")) {
+        return jsonResponse({ objects: [object], next_cursor: object.key });
+      }
+      if (target.includes("/storage/objects") && init.method === "DELETE") {
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    },
+  });
+
+  const first = await client.storage.listPage({ prefix: "images/", limit: 10 });
+  const second = await client.storage.listPage({ prefix: "images/", limit: 10 });
+
+  assert.equal(first.objects.length, 1);
+  assert.equal(first.nextCursor, object.key);
+  assert.equal(second.objects.length, 1);
+  assert.equal(calls.filter((call) => call.target.includes("/storage/objects/list")).length, 1);
+
+  await client.storage.remove({ key: object.key });
+  await client.storage.listPage({ prefix: "images/", limit: 10 });
+
+  assert.equal(calls.filter((call) => call.target.includes("/storage/objects/list")).length, 2);
+});
+
+test("storage.listPage sends a cursor and storage.download caches signed URLs", async () => {
+  const calls = [];
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storageBucket: "app-bucket",
+    storage,
+    fetch: async (url, init) => {
+      const target = String(url);
+      calls.push({ target, init });
+      if (target.includes("/storage/objects/list")) {
+        return jsonResponse({ objects: [] });
+      }
+      return jsonResponse({
+        url: "https://cdn.example/signed",
+        method: "GET",
+        expires_at: new Date(Date.now() + 900_000).toISOString(),
+      });
+    },
+  });
+
+  await client.storage.listPage({ prefix: "images/", cursor: "images/a.png", limit: 10 });
+  assert.match(calls[0].target, /cursor=images%2Fa.png/);
+
+  const first = await client.storage.download({ key: "images/avatar.png", expiresIn: 900 });
+  const second = await client.storage.download({ key: "images/avatar.png", expiresIn: 900 });
+
+  assert.equal(first.url, "https://cdn.example/signed");
+  assert.equal(second.url, first.url);
+  assert.equal(calls.filter((call) => call.target.includes("/storage/objects?")).length, 1);
+});
+
 test("signOut clears local session state", async () => {
   const storage = createStorage();
   storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));

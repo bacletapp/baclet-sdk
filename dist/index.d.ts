@@ -107,7 +107,12 @@ export interface StorageObjectInput {
 export interface StorageListInput {
     bucket?: string;
     prefix?: string;
+    cursor?: string;
     limit?: number;
+}
+export interface StorageListPage {
+    objects: StorageObject[];
+    nextCursor?: string;
 }
 export interface StorageMutationInput {
     bucket?: string;
@@ -124,6 +129,7 @@ export interface BacletStorage {
     }): Promise<string>;
     info(input: StorageObjectInput): Promise<StorageObject>;
     list(input: StorageListInput): Promise<StorageObject[]>;
+    listPage(input: StorageListInput): Promise<StorageListPage>;
     remove(input: StorageObjectInput): Promise<void>;
     copy(input: StorageMutationInput): Promise<StorageObject>;
     move(input: StorageMutationInput): Promise<StorageObject>;
@@ -174,6 +180,8 @@ export declare class BacletClient {
     private readonly autoRefresh;
     private readonly tokensKey;
     private readonly userKey;
+    private readonly expiresKey;
+    private readonly storageCache;
     private readonly listeners;
     private readonly authService;
     private readonly storageService;
@@ -206,9 +214,11 @@ export declare class BacletClient {
     private request;
     private throwResponseError;
     private readTokens;
+    private readTokenExpiry;
     private writeSession;
     private applySession;
     private clearSession;
+    private clearStorageCache;
     private emit;
     private tokensFromParams;
     private clearLocationFragment;

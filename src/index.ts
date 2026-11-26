@@ -135,7 +135,13 @@ export interface StorageObjectInput {
 export interface StorageListInput {
   bucket?: string;
   prefix?: string;
+  cursor?: string;
   limit?: number;
+}
+
+export interface StorageListPage {
+  objects: StorageObject[];
+  nextCursor?: string;
 }
 
 export interface StorageMutationInput {
@@ -150,6 +156,7 @@ export interface BacletStorage {
   signedURL(input: StorageObjectInput & { expiresIn?: number }): Promise<string>;
   info(input: StorageObjectInput): Promise<StorageObject>;
   list(input: StorageListInput): Promise<StorageObject[]>;
+  listPage(input: StorageListInput): Promise<StorageListPage>;
   remove(input: StorageObjectInput): Promise<void>;
   copy(input: StorageMutationInput): Promise<StorageObject>;
   move(input: StorageMutationInput): Promise<StorageObject>;
@@ -177,6 +184,16 @@ export interface BacletAuth {
 }
 
 const bacletApps = new Map<string, BacletClient>();
+
+const SESSION_REFRESH_SKEW_MS = 60_000;
+const STORAGE_CACHE_TTL_MS = 30_000;
+const STORAGE_DOWNLOAD_CACHE_TTL_MS = 5 * 60_000;
+const STORAGE_CACHE_SEPARATOR = "\u0000";
+
+type StorageCacheEntry = {
+  expiresAt: number;
+  value: unknown;
+};
 
 const memoryValues = new Map<string, string>();
 
@@ -264,6 +281,17 @@ function parseTokens(value: string | null): BacletTokens | null {
   }
 }
 
+function parseUser(value: string | null): BacletUser | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<BacletUser>;
+    if (!parsed || typeof parsed.id !== "string" || typeof parsed.display_name !== "string") return null;
+    return parsed as BacletUser;
+  } catch {
+    return null;
+  }
+}
+
 function parseResponse<T>(response: Response): Promise<T> {
   if (response.status === 204) return Promise.resolve(undefined as T);
   return response.text().then((text) => (text ? (JSON.parse(text) as T) : (undefined as T)));
@@ -293,6 +321,8 @@ export class BacletClient {
   private readonly autoRefresh: boolean;
   private readonly tokensKey: string;
   private readonly userKey: string;
+  private readonly expiresKey: string;
+  private readonly storageCache = new Map<string, StorageCacheEntry>();
   private readonly listeners = new Set<AuthStateListener>();
   private readonly authService: BacletAuth;
   private readonly storageService: BacletStorage;
@@ -315,6 +345,7 @@ export class BacletClient {
     this.autoRefresh = options.autoRefresh ?? true;
     this.tokensKey = `baclet:${this.projectID}:tokens`;
     this.userKey = `baclet:${this.projectID}:user`;
+    this.expiresKey = `baclet:${this.projectID}:expires_at`;
     this.authService = this.createAuthService();
     this.storageService = this.createStorageService();
   }
@@ -367,12 +398,67 @@ export class BacletClient {
       if (input.expiresIn) query.set("expires_in", String(input.expiresIn));
       return `?${query.toString()}`;
     };
+    const cacheKey = (...parts: string[]) => parts.join(STORAGE_CACHE_SEPARATOR);
+    const readCache = <T,>(key: string): T | undefined => {
+      const entry = this.storageCache.get(key);
+      if (!entry) return undefined;
+      if (Date.now() >= entry.expiresAt) {
+        this.storageCache.delete(key);
+        return undefined;
+      }
+      return entry.value as T;
+    };
+    const writeCache = (key: string, value: unknown, ttl: number) => {
+      if (ttl > 0) this.storageCache.set(key, { expiresAt: Date.now() + ttl, value });
+    };
+    const listPage = async (input: StorageListInput): Promise<StorageListPage> => {
+      const bucket = bucketFor(input.bucket);
+      const query = new URLSearchParams({ bucket });
+      if (input.prefix) query.set("prefix", input.prefix);
+      if (input.cursor) query.set("cursor", input.cursor);
+      if (input.limit) query.set("limit", String(input.limit));
+      const key = cacheKey("list", bucket, input.prefix ?? "", input.cursor ?? "", input.limit ? String(input.limit) : "");
+      const cached = readCache<StorageListPage>(key);
+      if (cached) return cached;
+      const result = await this.storageRequest<{ objects: StorageObject[]; next_cursor?: string }>(
+        path(`/objects/list?${query.toString()}`),
+      );
+      const page: StorageListPage = {
+        objects: result.objects,
+        nextCursor: result.next_cursor || undefined,
+      };
+      writeCache(key, page, STORAGE_CACHE_TTL_MS);
+      return page;
+    };
+    const info = async (input: StorageObjectInput): Promise<StorageObject> => {
+      const bucket = bucketFor(input.bucket);
+      const key = cacheKey("info", bucket, input.key);
+      const cached = readCache<StorageObject>(key);
+      if (cached) return cached;
+      const object = await this.storageRequest<StorageObject>(path(`/objects/info${objectQuery(input)}`));
+      writeCache(key, object, STORAGE_CACHE_TTL_MS);
+      return object;
+    };
+    const download = async (input: StorageObjectInput & { expiresIn?: number }): Promise<StorageDownload> => {
+      const bucket = bucketFor(input.bucket);
+      const key = cacheKey("download", bucket, input.key, input.expiresIn ? String(input.expiresIn) : "");
+      const cached = readCache<StorageDownload>(key);
+      if (cached) return cached;
+      const result = await this.storageRequest<StorageDownload>(path(`/objects${objectQuery(input)}`));
+      const expiresAt = Date.parse(result.expires_at);
+      if (Number.isFinite(expiresAt)) {
+        const ttl = Math.min(expiresAt - Date.now() - SESSION_REFRESH_SKEW_MS, STORAGE_DOWNLOAD_CACHE_TTL_MS);
+        writeCache(key, result, ttl);
+      }
+      return result;
+    };
     return {
       upload: async (input: StorageUploadInput) => {
+        const bucket = bucketFor(input.bucket);
         const upload = await this.storageRequest<StorageUploadResult>(path("/uploads"), {
           method: "POST",
           body: {
-            bucket: bucketFor(input.bucket),
+            bucket,
             key: input.key,
             size_bytes: input.sizeBytes ?? input.file.size,
             content_type: input.contentType ?? input.file.type,
@@ -398,32 +484,37 @@ export class BacletClient {
           method: "POST",
           body: { token: upload.token },
         });
+        this.clearStorageCache(bucket);
         return object;
       },
-      download: (input) => this.storageRequest<StorageDownload>(path(`/objects${objectQuery(input)}`)),
-      signedURL: async (input) => {
-        const result = await this.storageRequest<StorageDownload>(path(`/objects${objectQuery(input)}`));
-        return result.url;
-      },
-      info: (input) => this.storageRequest<StorageObject>(path(`/objects/info${objectQuery(input)}`)),
-      list: async (input) => {
-        const query = new URLSearchParams({ bucket: bucketFor(input.bucket) });
-        if (input.prefix) query.set("prefix", input.prefix);
-        if (input.limit) query.set("limit", String(input.limit));
-        const result = await this.storageRequest<{ objects: StorageObject[] }>(path(`/objects/list?${query.toString()}`));
-        return result.objects;
-      },
+      download,
+      signedURL: async (input) => (await download(input)).url,
+      info,
+      list: async (input) => (await listPage(input)).objects,
+      listPage,
       remove: async (input) => {
+        const bucket = bucketFor(input.bucket);
         await this.storageRequest<{ ok: boolean }>(path(`/objects${objectQuery(input)}`), { method: "DELETE" });
+        this.clearStorageCache(bucket);
       },
-      copy: (input) => this.storageRequest<StorageObject>(path("/objects/copy"), {
-        method: "POST",
-        body: { bucket: bucketFor(input.bucket), from: input.from, to: input.to },
-      }),
-      move: (input) => this.storageRequest<StorageObject>(path("/objects/move"), {
-        method: "POST",
-        body: { bucket: bucketFor(input.bucket), from: input.from, to: input.to },
-      }),
+      copy: async (input) => {
+        const bucket = bucketFor(input.bucket);
+        const object = await this.storageRequest<StorageObject>(path("/objects/copy"), {
+          method: "POST",
+          body: { bucket, from: input.from, to: input.to },
+        });
+        this.clearStorageCache(bucket);
+        return object;
+      },
+      move: async (input) => {
+        const bucket = bucketFor(input.bucket);
+        const object = await this.storageRequest<StorageObject>(path("/objects/move"), {
+          method: "POST",
+          body: { bucket, from: input.from, to: input.to },
+        });
+        this.clearStorageCache(bucket);
+        return object;
+      },
     };
   }
 
@@ -497,6 +588,9 @@ export class BacletClient {
       throw new BacletError("OAuth response did not include tokens.", 400);
     }
     this.tokenStorage.setItem(this.tokensKey, JSON.stringify(tokens));
+    this.tokenStorage.removeItem(this.userKey);
+    this.tokenStorage.removeItem(this.expiresKey);
+    this.clearStorageCache();
     const session = await this.getSession();
     if (!session) {
       throw new BacletError("OAuth sign-in could not load the user.", 401);
@@ -535,6 +629,22 @@ export class BacletClient {
   async getSession(): Promise<BacletSession | null> {
     const tokens = this.readTokens();
     if (!tokens) return null;
+    const cachedUser = parseUser(this.tokenStorage.getItem(this.userKey));
+    const expiresAt = this.readTokenExpiry();
+    if (cachedUser && expiresAt !== null && Date.now() < expiresAt - SESSION_REFRESH_SKEW_MS) {
+      return { user: cachedUser, tokens };
+    }
+    if (this.autoRefresh && tokens.refresh_token && expiresAt !== null && Date.now() >= expiresAt - SESSION_REFRESH_SKEW_MS) {
+      try {
+        return await this.refreshSession(tokens.refresh_token);
+      } catch (error) {
+        if (!hasStatus(error, 401) && cachedUser && Date.now() < expiresAt) {
+          return { user: cachedUser, tokens };
+        }
+        this.clearSession();
+        return null;
+      }
+    }
     try {
       const user = await this.currentUser(tokens.access_token);
       const session = { user, tokens };
@@ -670,20 +780,46 @@ export class BacletClient {
     return tokens;
   }
 
+  private readTokenExpiry(): number | null {
+    const value = Number(this.tokenStorage.getItem(this.expiresKey));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+
   private writeSession(session: BacletSession): void {
+    const expiresAt = Date.now() + Math.max(0, session.tokens.expires_in) * 1000;
     this.tokenStorage.setItem(this.tokensKey, JSON.stringify(session.tokens));
     this.tokenStorage.setItem(this.userKey, JSON.stringify(session.user));
+    this.tokenStorage.setItem(this.expiresKey, String(expiresAt));
     this.emit(session);
   }
 
   private applySession(session: BacletSession): void {
+    this.clearStorageCache();
     this.writeSession(session);
   }
 
   private clearSession(): void {
     this.tokenStorage.removeItem(this.tokensKey);
     this.tokenStorage.removeItem(this.userKey);
+    this.tokenStorage.removeItem(this.expiresKey);
+    this.clearStorageCache();
     this.emit(null);
+  }
+
+  private clearStorageCache(bucket?: string): void {
+    if (!bucket) {
+      this.storageCache.clear();
+      return;
+    }
+    for (const key of this.storageCache.keys()) {
+      if (
+        key.startsWith(`list${STORAGE_CACHE_SEPARATOR}${bucket}${STORAGE_CACHE_SEPARATOR}`) ||
+        key.startsWith(`info${STORAGE_CACHE_SEPARATOR}${bucket}${STORAGE_CACHE_SEPARATOR}`) ||
+        key.startsWith(`download${STORAGE_CACHE_SEPARATOR}${bucket}${STORAGE_CACHE_SEPARATOR}`)
+      ) {
+        this.storageCache.delete(key);
+      }
+    }
   }
 
   private emit(session: BacletSession | null): void {
