@@ -618,9 +618,18 @@ export class BacletClient {
     }).then((result) => result.user);
   }
 
-  private storageRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
-    const accessToken = options.accessToken ?? this.readTokens()?.access_token;
-    return this.request<T>(path, { ...options, accessToken });
+  private async storageRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const tokens = this.readTokens();
+    const accessToken = options.accessToken ?? tokens?.access_token;
+    try {
+      return await this.request<T>(path, { ...options, accessToken });
+    } catch (error) {
+      if (!hasStatus(error, 401) || options.accessToken || !this.autoRefresh || !tokens?.refresh_token) {
+        throw error;
+      }
+      const session = await this.refreshSession(tokens.refresh_token);
+      return this.request<T>(path, { ...options, accessToken: session.tokens.access_token });
+    }
   }
 
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {

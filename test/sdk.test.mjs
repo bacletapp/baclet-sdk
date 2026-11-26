@@ -203,6 +203,49 @@ test("storage.download returns a signed URL and sends the user token", async () 
   assert.equal(calls[0].init.headers.Authorization, "Bearer access-token");
 });
 
+test("storage refreshes an expired access token and retries", async () => {
+  const calls = [];
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  const refreshedTokens = {
+    access_token: "new-access-token",
+    refresh_token: "new-refresh-token",
+    expires_in: 3600,
+    token_type: "Bearer",
+  };
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    storageBucket: "app-bucket",
+    storage,
+    fetch: async (url, init) => {
+      const target = String(url);
+      calls.push({ target, init });
+      if (target.endsWith("/auth/" + projectID + "/refresh")) {
+        return jsonResponse({ user, tokens: refreshedTokens });
+      }
+      if (target.includes("/storage/objects") && init.headers.Authorization === "Bearer access-token") {
+        return jsonResponse({ title: "Unauthorized", status: 401, detail: "invalid or expired token" }, 401);
+      }
+      return jsonResponse({
+        url: "https://cdn.example/signed",
+        method: "GET",
+        expires_at: "2026-01-01T00:15:00Z",
+      });
+    },
+  });
+
+  const signed = await client.storage.signedURL({ key: "images/avatar.png", expiresIn: 900 });
+
+  assert.equal(signed, "https://cdn.example/signed");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].init.headers.Authorization, "Bearer access-token");
+  assert.equal(calls[1].target, `https://api.baclet.app/v1/auth/${projectID}/refresh`);
+  assert.equal(JSON.parse(calls[1].init.body).refresh_token, "refresh-token");
+  assert.equal(calls[2].init.headers.Authorization, "Bearer new-access-token");
+  assert.equal(storage.getItem(`baclet:${projectID}:tokens`), JSON.stringify(refreshedTokens));
+});
+
 test("storage methods require a configured or explicit bucket", async () => {
   const client = new BacletClient({
     apiUrl,
