@@ -1,6 +1,6 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "BACLET users database SDK for browsers and servers",
   "type": "module",
   "main": "./dist/index.js",
