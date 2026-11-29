@@ -46,6 +46,39 @@ export interface BacletConfig {
     storageBucket?: string;
     secretKey?: string;
 }
+export type ModelFieldType = "string" | "text" | "integer" | "decimal" | "boolean" | "uuid" | "timestamp" | "date" | "json" | "enum";
+export interface ModelField {
+    type: ModelFieldType;
+    required?: boolean;
+    default?: string | number | boolean | null | {
+        expr: string;
+    };
+    unique?: boolean;
+    index?: boolean;
+    values?: readonly string[];
+    precision?: number;
+    scale?: number;
+    reference?: {
+        model: string;
+        field?: string;
+        onDelete?: "cascade" | "restrict" | "set null";
+    };
+}
+export interface ModelDefinition<TName extends string = string, TFields extends Record<string, ModelField> = Record<string, ModelField>> {
+    name: TName;
+    fields: TFields;
+}
+export interface BacletSchemaConfig {
+    projectId: string;
+    schema: {
+        models: string | string[];
+    };
+    apiUrl?: string;
+}
+export type FieldValue<T extends ModelField> = T["type"] extends "string" | "text" | "uuid" ? string : T["type"] extends "integer" | "decimal" ? number : T["type"] extends "boolean" ? boolean : T["type"] extends "timestamp" | "date" ? string : T["type"] extends "json" ? unknown : T["type"] extends "enum" ? T["values"] extends readonly (infer V)[] ? V : string : never;
+export type InferModel<T extends ModelDefinition> = {
+    [K in keyof T["fields"]]: FieldValue<T["fields"][K]>;
+};
 export interface BacletClientOptions extends BacletConfig {
     storage?: StorageLike | null;
     autoRefresh?: boolean;
@@ -227,5 +260,7 @@ export declare function initializeBaclet(config: BacletConfig, name?: string): B
 export declare function getBaclet(name?: string): BacletClient;
 export declare function getAuth(client?: BacletClient): BacletAuth;
 export declare function createBacletClient(options: BacletClientOptions): BacletClient;
+export declare function defineModel<const TName extends string, const TFields extends Record<string, ModelField>>(model: ModelDefinition<TName, TFields>): ModelDefinition<TName, TFields>;
+export declare function defineConfig<const T extends BacletSchemaConfig>(config: T): T;
 export declare const Baclet: typeof BacletClient;
 export default BacletClient;

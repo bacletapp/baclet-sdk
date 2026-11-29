@@ -1,7 +1,15 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "BACLET users database SDK for browsers and servers",
+  "homepage": "https://baclet.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bacletapp/baclet-sdk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bacletapp/baclet-sdk/issues"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -664,5 +664,11 @@ export function getAuth(client = getBaclet()) {
 export function createBacletClient(options) {
     return new BacletClient(options);
 }
+export function defineModel(model) {
+    return model;
+}
+export function defineConfig(config) {
+    return config;
+}
 export const Baclet = BacletClient;
 export default BacletClient;

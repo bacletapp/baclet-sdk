@@ -10,6 +10,8 @@
 - **Portable storage** — browser `localStorage` by default, in-memory fallback everywhere else.
 - **Small surface area** — one client, one `auth` namespace, no lock-in.
 
+**Links:** [Website](https://baclet.app) · [GitHub](https://github.com/bacletapp/baclet-sdk) · [Issues](https://github.com/bacletapp/baclet-sdk/issues)
+
 ---
 
 ## Installation
