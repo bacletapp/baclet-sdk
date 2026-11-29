@@ -537,6 +537,9 @@ export class BacletClient {
             return this.request(path, { ...options, accessToken: session.tokens.access_token });
         }
     }
+    async dataRequest(path, options = {}) {
+        return this.storageRequest(path, options);
+    }
     async request(path, options = {}) {
         const headers = {
             Accept: "application/json",

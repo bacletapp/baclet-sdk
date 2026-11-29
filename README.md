@@ -190,9 +190,60 @@ Pass `redirect: false` to `signInWithGoogle()` to receive the URL without naviga
 
 ---
 
+## Database
+
+```ts
+import {
+  enableDatabasePersistence,
+  equalTo,
+  get,
+  getDatabase,
+  limitToLast,
+  onValue,
+  orderByChild,
+  push,
+  query,
+  ref,
+  runTransaction,
+  serverTimestamp,
+  set,
+  startAfter,
+  update,
+} from "@baclet/sdk/database";
+
+const db = getDatabase(client);
+const products = query(
+  ref(db, "products"),
+  orderByChild("category"),
+  equalTo("shoes"),
+  limitToLast(20),
+);
+
+const snapshot = await get(products);
+const unsubscribe = onValue(products, (next) => render(next.val()));
+
+await push(ref(db, "products"), {
+  name: "Desk lamp",
+  price: 79,
+  category: "lighting",
+  createdAt: serverTimestamp(),
+});
+
+await update(ref(db, `products/${id}`), { price: 69 });
+
+await runTransaction(ref(db, `products/${id}`), (current) => ({
+  ...current,
+  stock: Number(current?.stock ?? 0) - 1,
+}));
+```
+
+Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It replays pending writes when the browser reconnects. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
+
+---
+
 ## Storage
 
-Firebase shows uploaded objects under **Storage → Files**. BACLET uses the same model: the bucket is the container created during provisioning, and object keys are paths inside that bucket. The bucket is not part of the key.
+BACLET uses buckets as containers and object keys as paths inside each bucket. The bucket is not part of the key.
 
 Initialize the client with the bucket shown in the BACLET dashboard:
 
@@ -338,6 +389,14 @@ import type {
   StorageObjectInput,
   StorageUploadInput,
 } from "@baclet/sdk";
+```
+
+```ts
+import { getAuth, signInWithEmailAndPassword } from "@baclet/sdk/auth";
+import { getDatabase, ref, onValue } from "@baclet/sdk/database";
+import { getStorage, ref as storageRef, uploadBytes } from "@baclet/sdk/storage";
+import { subscribeSnapshot } from "@baclet/sdk/realtime";
+import { clearDatabaseCache, enableDatabasePersistence } from "@baclet/sdk/cache";
 ```
 
 `Baclet` is an alias for `BacletClient`. The class is also the default export.

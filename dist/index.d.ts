@@ -101,6 +101,11 @@ export type AuthStateListener = (session: BacletSession | null) => void;
 type MessageResponse = {
     message: string;
 };
+type RequestOptions = {
+    method?: string;
+    body?: unknown;
+    accessToken?: string;
+};
 export interface StorageObject {
     key: string;
     size_bytes: number;
@@ -245,6 +250,7 @@ export declare class BacletClient {
     private authPath;
     private currentUser;
     private storageRequest;
+    dataRequest<T>(path: string, options?: RequestOptions): Promise<T>;
     private request;
     private throwResponseError;
     private readTokens;

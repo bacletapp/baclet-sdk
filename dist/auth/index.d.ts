@@ -1,0 +1,10 @@
+import type { AuthStateListener, BacletAuth, BacletClient, BacletSession, BacletUser } from "../index.js";
+export type Auth = BacletAuth;
+export declare function getAuth(client?: BacletClient): Auth;
+export declare function signInWithEmailAndPassword(auth: Auth, email: string, password: string): Promise<BacletSession>;
+export declare function createUserWithEmailAndPassword(auth: Auth, email: string, password: string, fullName?: string): Promise<BacletSession>;
+export declare function signInAnonymously(auth: Auth): Promise<BacletSession>;
+export declare function signOut(auth: Auth): Promise<void>;
+export declare function onAuthStateChanged(auth: Auth, listener: AuthStateListener): () => void;
+export declare function getCurrentUser(auth: Auth): Promise<BacletUser | null>;
+export declare function getIdToken(auth: Auth): Promise<string | null>;

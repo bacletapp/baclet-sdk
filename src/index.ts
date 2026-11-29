@@ -804,6 +804,10 @@ export class BacletClient {
     }
   }
 
+  async dataRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    return this.storageRequest<T>(path, options);
+  }
+
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
