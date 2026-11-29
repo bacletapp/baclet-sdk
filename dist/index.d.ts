@@ -69,7 +69,7 @@ export interface ModelDefinition<TName extends string = string, TFields extends 
     fields: TFields;
 }
 export interface BacletSchemaConfig {
-    projectId: string;
+    publishableKey: string;
     schema: {
         models: string | string[];
     };
@@ -197,6 +197,7 @@ export interface BacletAuth {
     }>;
     onAuthStateChanged(listener: AuthStateListener): () => void;
 }
+export declare function projectIDFromPublishableKey(publishableKey: string): string;
 export declare class BacletError extends Error {
     readonly status: number;
     readonly details: unknown;

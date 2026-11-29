@@ -90,7 +90,7 @@ export interface ModelDefinition<
 }
 
 export interface BacletSchemaConfig {
-  projectId: string;
+  publishableKey: string;
   schema: { models: string | string[] };
   apiUrl?: string;
 }
@@ -279,7 +279,7 @@ function resolveStorage(storage: StorageLike | null | undefined): StorageLike {
   return memoryStorage;
 }
 
-function projectIDFromKey(publishableKey: string): string {
+export function projectIDFromPublishableKey(publishableKey: string): string {
   const match = publishableKey.match(/^pb_([0-9a-fA-F-]{36})_/);
   if (!match) {
     throw new BacletError("Invalid BACLET publishable key.", 400);
@@ -398,7 +398,7 @@ export class BacletClient {
     this.publishableKey = options.publishableKey;
     this.storageBucket = options.storageBucket?.trim() || undefined;
     this.secretKey = options.secretKey;
-    this.projectID = projectIDFromKey(options.publishableKey);
+    this.projectID = projectIDFromPublishableKey(options.publishableKey);
     this.tokenStorage = resolveStorage(options.storage);
     this.fetchImpl = (options.fetch ?? globalThis.fetch).bind(globalThis);
     if (typeof this.fetchImpl !== "function") {
