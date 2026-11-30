@@ -8,7 +8,7 @@
 - **Framework agnostic** — use it with React, Next.js, Vue, Svelte, or plain JavaScript.
 - **Session-aware** — access tokens, refresh tokens, and user state are managed for you.
 - **Portable storage** — browser `localStorage` by default, in-memory fallback everywhere else.
-- **Small surface area** — one client, one `auth` namespace, no lock-in.
+- **Small surface area** — one client with `auth`, `database`, `storage`, `realtime`, and `cache` subpaths.
 
 **Links:** [Website](https://baclet.app) · [GitHub](https://github.com/bacletapp/baclet-sdk) · [Issues](https://github.com/bacletapp/baclet-sdk/issues)
 
@@ -38,7 +38,8 @@ Open the dashboard, choose a workspace, then go to **Projects → your project �
 ### 1. Initialize once
 
 ```ts
-import { initializeBaclet, getAuth } from "@baclet/sdk";
+import { initializeBaclet } from "@baclet/sdk";
+import { getAuth } from "@baclet/sdk/auth";
 
 export const baclet = initializeBaclet({
   apiUrl: process.env.BACLET_API_URL!,
@@ -55,10 +56,13 @@ The client derives your project ID from the publishable key (`pb_<uuid>_...`), s
 ### 2. Sign a user in
 
 ```ts
-const session = await auth.signIn({
-  email: "ada@example.com",
-  password: "correct-horse-battery-staple",
-});
+import { signInWithEmailAndPassword } from "@baclet/sdk/auth";
+
+const session = await signInWithEmailAndPassword(
+  auth,
+  "ada@example.com",
+  "correct-horse-battery-staple",
+);
 
 console.log(session.user.display_name);
 ```
@@ -68,16 +72,18 @@ A successful sign-in persists the session and notifies every `onAuthStateChanged
 ### 3. Read the current session
 
 ```ts
-const session = await auth.getSession();
+import { getCurrentUser } from "@baclet/sdk/auth";
 
-if (session) {
-  console.log("Signed in as", session.user.email ?? session.user.id);
+const user = await getCurrentUser(auth);
+
+if (user) {
+  console.log("Signed in as", user.email ?? user.id);
 } else {
   console.log("No active session");
 }
 ```
 
-`getSession()` validates the stored access token against `/me`. If the token is expired and `autoRefresh` is enabled, it refreshes the session automatically before giving up.
+`auth.getSession()` validates the stored access token against `/me`. If the token is expired and `autoRefresh` is enabled, it refreshes the session automatically before giving up.
 
 ---
 
@@ -123,58 +129,79 @@ A `StorageLike` object only needs `getItem`, `setItem`, and `removeItem`.
 
 ## Authentication
 
-All methods are available on `baclet.auth` and directly on the client.
+The preferred API is the `@baclet/sdk/auth` subpath. Every helper takes the `auth` instance from `getAuth()`. The same methods remain available on `auth` and directly on the client.
 
 ### Email and password
 
 ```ts
-const session = await auth.signUp({
-  fullName: "Ada Lovelace",
-  email: "ada@example.com",
-  password: "correct-horse-battery-staple",
-});
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+} from "@baclet/sdk/auth";
 
-await auth.signIn({ email: "ada@example.com", password: "correct-horse-battery-staple" });
+const session = await createUserWithEmailAndPassword(
+  auth,
+  "ada@example.com",
+  "correct-horse-battery-staple",
+  "Ada Lovelace",
+);
+
+await signInWithEmailAndPassword(
+  auth,
+  "ada@example.com",
+  "correct-horse-battery-staple",
+);
 ```
 
-| Method | Returns | Notes |
+| Helper | Returns | Notes |
 | --- | --- | --- |
-| `signUp(input)` | `BacletSession` | Creates the account and signs it in immediately. |
-| `signIn(input)` | `BacletSession` | Exchanges credentials for a session. |
-| `signInAnonymously()` | `BacletSession` | Creates a guest session. |
-| `signOut()` | `void` | Revokes the server-side session when possible, then clears local state. |
-| `signOutWithTokens(accessToken, refreshToken?)` | `{ message }` | Server-side sign-out for explicit tokens. |
+| `createUserWithEmailAndPassword(auth, email, password, fullName?)` | `BacletSession` | Creates the account and signs it in immediately. |
+| `signInWithEmailAndPassword(auth, email, password)` | `BacletSession` | Exchanges credentials for a session. |
+| `signInAnonymously(auth)` | `BacletSession` | Creates a guest session. |
+| `signOut(auth)` | `void` | Revokes the server-side session when possible, then clears local state. |
+| `signOutWithTokens(auth, accessToken, refreshToken?)` | `{ message }` | Server-side sign-out for explicit tokens. |
 
 ### Account verification and recovery
 
 ```ts
-await auth.resendVerification("ada@example.com");
-await auth.verifyEmail(tokenFromEmail);
+import {
+  forgotPassword,
+  resendVerification,
+  resetPassword,
+  verifyEmail,
+} from "@baclet/sdk/auth";
 
-await auth.forgotPassword("ada@example.com");
-await auth.resetPassword(tokenFromEmail, "a-new-strong-password");
+await resendVerification(auth, "ada@example.com");
+await verifyEmail(auth, tokenFromEmail);
+
+await forgotPassword(auth, "ada@example.com");
+await resetPassword(auth, tokenFromEmail, "a-new-strong-password");
 ```
 
-| Method | Returns |
+| Helper | Returns |
 | --- | --- |
-| `verifyEmail(token)` | `{ message }` |
-| `resendVerification(email)` | `{ message }` |
-| `forgotPassword(email)` | `{ message }` |
-| `resetPassword(token, password)` | `{ message }` |
+| `verifyEmail(auth, token)` | `{ message }` |
+| `resendVerification(auth, email)` | `{ message }` |
+| `forgotPassword(auth, email)` | `{ message }` |
+| `resetPassword(auth, token, password)` | `{ message }` |
 
 ### Google sign-in
 
 ```ts
+import { signInWithGoogle } from "@baclet/sdk/auth";
+
 // Redirect the browser to Google and return the generated URL.
-const url = await auth.signInWithGoogle({
-  redirectTo: "/dashboard",
+const url = await signInWithGoogle(auth, {
+  redirectTo: window.location.origin + window.location.pathname,
 });
 ```
 
-On your callback page:
+On your callback page, or on app startup for a single-page app:
 
 ```ts
-const session = await auth.handleOAuthRedirect();
+import { handleOAuthRedirect } from "@baclet/sdk/auth";
+
+const session = await handleOAuthRedirect(auth);
 ```
 
 `handleOAuthRedirect()` reads tokens from the URL fragment, clears the fragment from browser history, persists the session, and returns it. If the provider reports an error, it clears local session state and throws a `BacletError`.
@@ -182,7 +209,11 @@ const session = await auth.handleOAuthRedirect();
 Use `getGoogleAuthorizationURL()` when you want to handle navigation yourself:
 
 ```ts
-const url = await auth.getGoogleAuthorizationURL({ redirectTo: "/dashboard" });
+import { getGoogleAuthorizationURL } from "@baclet/sdk/auth";
+
+const url = await getGoogleAuthorizationURL(auth, {
+  redirectTo: "/dashboard",
+});
 window.location.assign(url);
 ```
 
@@ -343,9 +374,10 @@ Every non-2xx response becomes a `BacletError` with a numeric `status` and the p
 
 ```ts
 import { BacletError } from "@baclet/sdk";
+import { signInWithEmailAndPassword } from "@baclet/sdk/auth";
 
 try {
-  await auth.signIn({ email, password });
+  await signInWithEmailAndPassword(auth, email, password);
 } catch (error) {
   if (error instanceof BacletError) {
     console.error(error.status, error.message, error.details);
@@ -392,7 +424,13 @@ import type {
 ```
 
 ```ts
-import { getAuth, signInWithEmailAndPassword } from "@baclet/sdk/auth";
+import {
+  getAuth,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signInWithGoogle,
+  handleOAuthRedirect,
+} from "@baclet/sdk/auth";
 import { getDatabase, ref, onValue } from "@baclet/sdk/database";
 import { getStorage, ref as storageRef, uploadBytes } from "@baclet/sdk/storage";
 import { subscribeSnapshot } from "@baclet/sdk/realtime";

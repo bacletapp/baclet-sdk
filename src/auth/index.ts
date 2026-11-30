@@ -1,10 +1,12 @@
 import { getBaclet } from "../index.js";
 import type {
+  AuthCapabilities,
   AuthStateListener,
   BacletAuth,
   BacletClient,
   BacletSession,
   BacletUser,
+  GoogleSignInOptions,
 } from "../index.js";
 
 export type Auth = BacletAuth;
@@ -34,6 +36,24 @@ export function signInAnonymously(auth: Auth): Promise<BacletSession> {
   return auth.signInAnonymously();
 }
 
+export function getGoogleAuthorizationURL(
+  auth: Auth,
+  options: GoogleSignInOptions = {},
+): Promise<string> {
+  return auth.getGoogleAuthorizationURL(options);
+}
+
+export function signInWithGoogle(
+  auth: Auth,
+  options: GoogleSignInOptions = {},
+): Promise<string> {
+  return auth.signInWithGoogle(options);
+}
+
+export function handleOAuthRedirect(auth: Auth): Promise<BacletSession | null> {
+  return auth.handleOAuthRedirect();
+}
+
 export function signOut(auth: Auth): Promise<void> {
   return auth.signOut();
 }
@@ -43,6 +63,38 @@ export function onAuthStateChanged(
   listener: AuthStateListener,
 ): () => void {
   return auth.onAuthStateChanged(listener);
+}
+
+export function capabilities(auth: Auth): Promise<AuthCapabilities> {
+  return auth.capabilities();
+}
+
+export function verifyEmail(auth: Auth, token: string): Promise<{ message: string }> {
+  return auth.verifyEmail(token);
+}
+
+export function resendVerification(auth: Auth, email: string): Promise<{ message: string }> {
+  return auth.resendVerification(email);
+}
+
+export function forgotPassword(auth: Auth, email: string): Promise<{ message: string }> {
+  return auth.forgotPassword(email);
+}
+
+export function resetPassword(
+  auth: Auth,
+  token: string,
+  password: string,
+): Promise<{ message: string }> {
+  return auth.resetPassword(token, password);
+}
+
+export function signOutWithTokens(
+  auth: Auth,
+  accessToken: string,
+  refreshToken?: string,
+): Promise<{ message: string }> {
+  return auth.signOutWithTokens(accessToken, refreshToken);
 }
 
 export async function getCurrentUser(auth: Auth): Promise<BacletUser | null> {

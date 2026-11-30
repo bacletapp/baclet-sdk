@@ -1,6 +1,6 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.2.9",
+  "version": "0.3.1",
   "description": "BACLET users database SDK for browsers and servers",
   "homepage": "https://baclet.app",
   "repository": {
