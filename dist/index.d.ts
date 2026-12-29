@@ -93,10 +93,14 @@ export interface SignInInput {
     email: string;
     password: string;
 }
-export interface GoogleSignInOptions {
+export type OAuthProvider = "google" | "apple" | "facebook" | "github" | "microsoft" | "twitter" | "yahoo" | "oidc";
+export interface OAuthSignInOptions {
+    /** Must be one of the project's allowed redirect URLs. The first one is the default. */
     redirectTo?: string;
+    /** Set to false to get the URL without opening it. */
     redirect?: boolean;
 }
+export type GoogleSignInOptions = OAuthSignInOptions;
 export type AuthStateListener = (session: BacletSession | null) => void;
 type MessageResponse = {
     message: string;
@@ -179,7 +183,11 @@ export interface BacletAuth {
     signInAnonymously(): Promise<BacletSession>;
     getGoogleAuthorizationURL(options?: GoogleSignInOptions): Promise<string>;
     signInWithGoogle(options?: GoogleSignInOptions): Promise<string>;
-    handleOAuthRedirect(): Promise<BacletSession | null>;
+    getAuthorizationURL(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+    signInWithProvider(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+    handleOAuthRedirect(url?: string): Promise<BacletSession | null>;
+    sendPhoneCode(phone: string): Promise<void>;
+    signInWithPhone(phone: string, code: string): Promise<BacletSession>;
     verifyEmail(token: string): Promise<{
         message: string;
     }>;
@@ -220,6 +228,8 @@ export declare class BacletClient {
     private readonly tokensKey;
     private readonly userKey;
     private readonly expiresKey;
+    private readonly verifierKey;
+    private refreshing;
     private readonly storageCache;
     private readonly listeners;
     private readonly authService;
@@ -233,23 +243,38 @@ export declare class BacletClient {
     signUp(input: SignUpInput): Promise<BacletSession>;
     signIn(input: SignInInput): Promise<BacletSession>;
     signInAnonymously(): Promise<BacletSession>;
+    /** The address where the user signs in with a provider. */
+    getAuthorizationURL(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+    signInWithProvider(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
     getGoogleAuthorizationURL(options?: GoogleSignInOptions): Promise<string>;
     signInWithGoogle(options?: GoogleSignInOptions): Promise<string>;
-    handleOAuthRedirect(): Promise<BacletSession | null>;
+    /** Finishes a provider sign-in. In a browser it reads the current address by default. */
+    handleOAuthRedirect(url?: string): Promise<BacletSession | null>;
+    /** Texts a sign-in code to a number such as +2348012345678. */
+    sendPhoneCode(phone: string): Promise<void>;
+    signInWithPhone(phone: string, code: string): Promise<BacletSession>;
+    /** Runs one of the project's functions and returns its result. */
+    callFunction<T = unknown>(name: string, data?: unknown): Promise<T>;
     verifyEmail(token: string): Promise<MessageResponse>;
     resendVerification(email: string): Promise<MessageResponse>;
     forgotPassword(email: string): Promise<MessageResponse>;
     resetPassword(token: string, password: string): Promise<MessageResponse>;
     getSession(): Promise<BacletSession | null>;
+    /** Renews the session once, however many callers, tabs or requests ask at the same time. */
     refreshSession(refreshToken?: string): Promise<BacletSession>;
+    private requestRefresh;
+    private withRefreshLock;
     getUser(): Promise<BacletUser | null>;
     getUserByToken(accessToken: string): Promise<BacletUser>;
     signOutWithTokens(accessToken: string, refreshToken?: string): Promise<MessageResponse>;
     signOut(): Promise<void>;
+    /** Calls the listener with the current session right away, then on every change. */
     onAuthStateChanged(listener: AuthStateListener): () => void;
     private authPath;
     private currentUser;
     private storageRequest;
+    /** Identifies whose data this client reads, so cached rows and queued writes never cross users. */
+    get dataScope(): string;
     dataRequest<T>(path: string, options?: RequestOptions): Promise<T>;
     private request;
     private throwResponseError;

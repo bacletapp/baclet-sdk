@@ -132,10 +132,24 @@ export interface SignInInput {
   password: string;
 }
 
-export interface GoogleSignInOptions {
+export type OAuthProvider =
+  | "google"
+  | "apple"
+  | "facebook"
+  | "github"
+  | "microsoft"
+  | "twitter"
+  | "yahoo"
+  | "oidc";
+
+export interface OAuthSignInOptions {
+  /** Must be one of the project's allowed redirect URLs. The first one is the default. */
   redirectTo?: string;
+  /** Set to false to get the URL without opening it. */
   redirect?: boolean;
 }
+
+export type GoogleSignInOptions = OAuthSignInOptions;
 
 export type AuthStateListener = (session: BacletSession | null) => void;
 
@@ -231,7 +245,11 @@ export interface BacletAuth {
   signInAnonymously(): Promise<BacletSession>;
   getGoogleAuthorizationURL(options?: GoogleSignInOptions): Promise<string>;
   signInWithGoogle(options?: GoogleSignInOptions): Promise<string>;
-  handleOAuthRedirect(): Promise<BacletSession | null>;
+  getAuthorizationURL(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+  signInWithProvider(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+  handleOAuthRedirect(url?: string): Promise<BacletSession | null>;
+  sendPhoneCode(phone: string): Promise<void>;
+  signInWithPhone(phone: string, code: string): Promise<BacletSession>;
   verifyEmail(token: string): Promise<{ message: string }>;
   resendVerification(email: string): Promise<{ message: string }>;
   forgotPassword(email: string): Promise<{ message: string }>;
@@ -257,26 +275,28 @@ type StorageCacheEntry = {
   value: unknown;
 };
 
-const memoryValues = new Map<string, string>();
-
-const memoryStorage: StorageLike = {
-  getItem: (key) => memoryValues.get(key) ?? null,
-  setItem: (key, value) => {
-    memoryValues.set(key, value);
-  },
-  removeItem: (key) => {
-    memoryValues.delete(key);
-  },
-};
+// Each client gets its own memory. Sharing it would hand one user's session to another on a server.
+function createMemoryStorage(): StorageLike {
+  const values = new Map<string, string>();
+  return {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => {
+      values.set(key, value);
+    },
+    removeItem: (key) => {
+      values.delete(key);
+    },
+  };
+}
 
 function resolveStorage(storage: StorageLike | null | undefined): StorageLike {
-  if (storage !== undefined) return storage ?? memoryStorage;
+  if (storage !== undefined) return storage ?? createMemoryStorage();
   try {
     if (typeof localStorage !== "undefined") return localStorage;
   } catch {
-    return memoryStorage;
+    return createMemoryStorage();
   }
-  return memoryStorage;
+  return createMemoryStorage();
 }
 
 export function projectIDFromPublishableKey(publishableKey: string): string {
@@ -323,6 +343,34 @@ function isBrowser(): boolean {
 
 function hasStatus(error: unknown, status: number): boolean {
   return error instanceof BacletError && error.status === status;
+}
+
+/** True when the server refused the session itself, rather than failing to answer. */
+function isRejected(error: unknown): boolean {
+  return hasStatus(error, 401) || hasStatus(error, 403);
+}
+
+const oauthReasons: Record<string, string> = {
+  access_denied: "Sign-in was cancelled.",
+  account_exists: "An account with this email already exists. Sign in the way you did before.",
+  email_not_verified: "Verify your email with this provider first, then try again.",
+  registration_disabled: "New accounts are not open right now.",
+  user_disabled: "This account is turned off.",
+};
+
+function base64URL(bytes: Uint8Array): string {
+  let text = "";
+  for (const byte of bytes) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Returns null where the browser offers no cryptography, such as plain http pages. */
+async function createPKCE(): Promise<{ verifier: string; challenge: string } | null> {
+  const crypto = globalThis.crypto;
+  if (!crypto?.subtle) return null;
+  const verifier = base64URL(crypto.getRandomValues(new Uint8Array(32)));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  return { verifier, challenge: base64URL(new Uint8Array(digest)) };
 }
 
 function parseTokens(value: string | null): BacletTokens | null {
@@ -384,6 +432,8 @@ export class BacletClient {
   private readonly tokensKey: string;
   private readonly userKey: string;
   private readonly expiresKey: string;
+  private readonly verifierKey: string;
+  private refreshing: Promise<BacletSession> | null = null;
   private readonly storageCache = new Map<string, StorageCacheEntry>();
   private readonly listeners = new Set<AuthStateListener>();
   private readonly authService: BacletAuth;
@@ -394,6 +444,9 @@ export class BacletClient {
       throw new BacletError("A BACLET publishable key is required.", 400);
     }
     validateSecretKey(options.secretKey);
+    if (options.secretKey && isBrowser()) {
+      throw new BacletError("Never use a BACLET secret key in a browser. Use the publishable key instead.", 400);
+    }
     this.apiUrl = normalizeAPIURL(options.apiUrl);
     this.publishableKey = options.publishableKey;
     this.storageBucket = options.storageBucket?.trim() || undefined;
@@ -408,6 +461,7 @@ export class BacletClient {
     this.tokensKey = `baclet:${this.projectID}:tokens`;
     this.userKey = `baclet:${this.projectID}:user`;
     this.expiresKey = `baclet:${this.projectID}:expires_at`;
+    this.verifierKey = `baclet:${this.projectID}:oauth_verifier`;
     this.authService = this.createAuthService();
     this.storageService = this.createStorageService();
   }
@@ -428,7 +482,11 @@ export class BacletClient {
       signInAnonymously: () => this.signInAnonymously(),
       getGoogleAuthorizationURL: (options?: GoogleSignInOptions) => this.getGoogleAuthorizationURL(options),
       signInWithGoogle: (options?: GoogleSignInOptions) => this.signInWithGoogle(options),
-      handleOAuthRedirect: () => this.handleOAuthRedirect(),
+      getAuthorizationURL: (provider: OAuthProvider, options?: OAuthSignInOptions) => this.getAuthorizationURL(provider, options),
+      signInWithProvider: (provider: OAuthProvider, options?: OAuthSignInOptions) => this.signInWithProvider(provider, options),
+      handleOAuthRedirect: (url?: string) => this.handleOAuthRedirect(url),
+      sendPhoneCode: (phone: string) => this.sendPhoneCode(phone),
+      signInWithPhone: (phone: string, code: string) => this.signInWithPhone(phone, code),
       verifyEmail: (token: string) => this.verifyEmail(token),
       resendVerification: (email: string) => this.resendVerification(email),
       forgotPassword: (email: string) => this.forgotPassword(email),
@@ -617,38 +675,64 @@ export class BacletClient {
     return result;
   }
 
-  async getGoogleAuthorizationURL(options: GoogleSignInOptions = {}): Promise<string> {
-    const query = options.redirectTo
-      ? `?redirect_to=${encodeURIComponent(options.redirectTo)}`
-      : "";
-    const result = await this.request<GoogleURLResponse>(this.authPath(`/google/url${query}`));
+  /** The address where the user signs in with a provider. */
+  async getAuthorizationURL(provider: OAuthProvider, options: OAuthSignInOptions = {}): Promise<string> {
+    const query = new URLSearchParams();
+    if (options.redirectTo) query.set("redirect_to", options.redirectTo);
+    const pkce = await createPKCE();
+    if (pkce) {
+      this.tokenStorage.setItem(this.verifierKey, pkce.verifier);
+      query.set("code_challenge", pkce.challenge);
+    } else {
+      this.tokenStorage.removeItem(this.verifierKey);
+    }
+    const suffix = query.size ? `?${query.toString()}` : "";
+    const result = await this.request<GoogleURLResponse>(
+      this.authPath(`/providers/${encodeURIComponent(provider)}/url${suffix}`),
+    );
     return result.url;
   }
 
-  async signInWithGoogle(options: GoogleSignInOptions = {}): Promise<string> {
-    const url = await this.getGoogleAuthorizationURL(options);
-    if (options.redirect !== false && isBrowser()) {
-      window.location.assign(url);
-    }
+  async signInWithProvider(provider: OAuthProvider, options: OAuthSignInOptions = {}): Promise<string> {
+    const url = await this.getAuthorizationURL(provider, options);
+    if (options.redirect !== false && isBrowser()) window.location.assign(url);
     return url;
   }
 
-  async handleOAuthRedirect(): Promise<BacletSession | null> {
-    if (!isBrowser()) return null;
-    const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  getGoogleAuthorizationURL(options: GoogleSignInOptions = {}): Promise<string> {
+    return this.getAuthorizationURL("google", options);
+  }
+
+  signInWithGoogle(options: GoogleSignInOptions = {}): Promise<string> {
+    return this.signInWithProvider("google", options);
+  }
+
+  /** Finishes a provider sign-in. In a browser it reads the current address by default. */
+  async handleOAuthRedirect(url?: string): Promise<BacletSession | null> {
+    if (url === undefined && !isBrowser()) return null;
+    const hash = url === undefined ? window.location.hash : url.slice(url.indexOf("#"));
+    const params = new URLSearchParams(hash.replace(/^#/, ""));
     const status = params.get("auth");
-    if (!status) return null;
-    this.clearLocationFragment();
+    if (status !== "success" && status !== "error") return null;
+    if (url === undefined) this.clearLocationFragment();
     if (status === "error") {
-      this.clearSession();
-      throw new BacletError(params.get("reason") ?? "OAuth sign-in failed.", 400);
+      const reason = params.get("reason") ?? "sign_in_failed";
+      throw new BacletError(oauthReasons[reason] ?? "Sign-in did not finish.", 400, { reason, provider: params.get("provider") });
     }
-    if (status !== "success") return null;
+    const code = params.get("code");
+    if (code) {
+      const verifier = this.tokenStorage.getItem(this.verifierKey);
+      this.tokenStorage.removeItem(this.verifierKey);
+      if (!verifier) throw new BacletError("This sign-in was started somewhere else. Try again.", 400);
+      const session = await this.request<BacletSession>(this.authPath("/exchange"), {
+        method: "POST",
+        body: { code, code_verifier: verifier },
+      });
+      this.applySession(session);
+      return session;
+    }
     const tokens = this.tokensFromParams(params);
-    if (!tokens) {
-      this.clearSession();
-      throw new BacletError("OAuth response did not include tokens.", 400);
-    }
+    if (!tokens) throw new BacletError("OAuth response did not include tokens.", 400);
     this.tokenStorage.setItem(this.tokensKey, JSON.stringify(tokens));
     this.tokenStorage.removeItem(this.userKey);
     this.tokenStorage.removeItem(this.expiresKey);
@@ -658,6 +742,29 @@ export class BacletClient {
       throw new BacletError("OAuth sign-in could not load the user.", 401);
     }
     return session;
+  }
+
+  /** Texts a sign-in code to a number such as +2348012345678. */
+  async sendPhoneCode(phone: string): Promise<void> {
+    await this.request<MessageResponse>(this.authPath("/phone/start"), { method: "POST", body: { phone } });
+  }
+
+  async signInWithPhone(phone: string, code: string): Promise<BacletSession> {
+    const session = await this.request<BacletSession>(this.authPath("/phone/verify"), {
+      method: "POST",
+      body: { phone, code },
+    });
+    this.applySession(session);
+    return session;
+  }
+
+  /** Runs one of the project's functions and returns its result. */
+  async callFunction<T = unknown>(name: string, data?: unknown): Promise<T> {
+    const response = await this.dataRequest<{ result: T }>(
+      `/v1/projects/${this.projectID}/functions/${encodeURIComponent(name)}`,
+      { method: "POST", body: { data: data ?? null } },
+    );
+    return response.result;
   }
 
   verifyEmail(token: string): Promise<MessageResponse> {
@@ -693,53 +800,64 @@ export class BacletClient {
     if (!tokens) return null;
     const cachedUser = parseUser(this.tokenStorage.getItem(this.userKey));
     const expiresAt = this.readTokenExpiry();
-    if (cachedUser && expiresAt !== null && Date.now() < expiresAt - SESSION_REFRESH_SKEW_MS) {
-      return { user: cachedUser, tokens };
-    }
-    if (this.autoRefresh && tokens.refresh_token && expiresAt !== null && Date.now() >= expiresAt - SESSION_REFRESH_SKEW_MS) {
-      try {
-        return await this.refreshSession(tokens.refresh_token);
-      } catch (error) {
-        if (!hasStatus(error, 401) && cachedUser && Date.now() < expiresAt) {
-          return { user: cachedUser, tokens };
-        }
-        this.clearSession();
-        return null;
-      }
-    }
+    const stale = expiresAt !== null && Date.now() >= expiresAt - SESSION_REFRESH_SKEW_MS;
+    if (cachedUser && expiresAt !== null && !stale) return { user: cachedUser, tokens };
     try {
-      const user = await this.currentUser(tokens.access_token);
-      const session = { user, tokens };
+      if (stale && this.autoRefresh && tokens.refresh_token) return await this.refreshSession();
+      const session = { user: await this.currentUser(tokens.access_token), tokens };
       this.writeSession(session);
       return session;
     } catch (error) {
-      if (hasStatus(error, 401) && this.autoRefresh && tokens.refresh_token) {
+      if (!isRejected(error)) {
+        // Being offline is not being signed out.
+        if (cachedUser) return { user: cachedUser, tokens };
+        throw error;
+      }
+      if (!stale && this.autoRefresh && tokens.refresh_token) {
         try {
-          return await this.refreshSession(tokens.refresh_token);
-        } catch {
-          this.clearSession();
-          return null;
+          return await this.refreshSession();
+        } catch (refreshError) {
+          if (!isRejected(refreshError)) throw refreshError;
         }
       }
-      if (hasStatus(error, 401)) {
-        this.clearSession();
-        return null;
-      }
-      throw error;
+      this.clearSession();
+      return null;
     }
   }
 
+  /** Renews the session once, however many callers, tabs or requests ask at the same time. */
   async refreshSession(refreshToken?: string): Promise<BacletSession> {
-    const token = refreshToken ?? this.readTokens()?.refresh_token;
+    const tokens = this.readTokens();
+    const token = refreshToken ?? tokens?.refresh_token;
     if (!token) {
       throw new BacletError("No refresh token is available.", 401);
     }
+    if (token !== tokens?.refresh_token) return this.requestRefresh(token);
+    this.refreshing ??= this.withRefreshLock(async () => {
+      const current = this.readTokens();
+      const user = parseUser(this.tokenStorage.getItem(this.userKey));
+      // Another tab renewed the session while this one waited.
+      if (current && user && current.refresh_token !== token) return { user, tokens: current };
+      return this.requestRefresh(token);
+    }).finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async requestRefresh(token: string): Promise<BacletSession> {
     const result = await this.request<BacletSession>(this.authPath("/refresh"), {
       method: "POST",
       body: { refresh_token: token },
     });
     this.applySession(result);
     return result;
+  }
+
+  private withRefreshLock<T>(work: () => Promise<T>): Promise<T> {
+    const locks = isBrowser() ? globalThis.navigator?.locks : undefined;
+    if (!locks) return work();
+    return locks.request(`baclet:${this.projectID}:refresh`, work) as Promise<T>;
   }
 
   getUser(): Promise<BacletUser | null> {
@@ -773,10 +891,21 @@ export class BacletClient {
     }
   }
 
+  /** Calls the listener with the current session right away, then on every change. */
   onAuthStateChanged(listener: AuthStateListener): () => void {
-    this.listeners.add(listener);
+    let notified = false;
+    const wrapped: AuthStateListener = (session) => {
+      notified = true;
+      listener(session);
+    };
+    this.listeners.add(wrapped);
+    void this.getSession()
+      .catch(() => null)
+      .then((session) => {
+        if (!notified && this.listeners.has(wrapped)) wrapped(session);
+      });
     return () => {
-      this.listeners.delete(listener);
+      this.listeners.delete(wrapped);
     };
   }
 
@@ -799,12 +928,32 @@ export class BacletClient {
       if (!hasStatus(error, 401) || options.accessToken || !this.autoRefresh || !tokens?.refresh_token) {
         throw error;
       }
-      const session = await this.refreshSession(tokens.refresh_token);
+      // Another request or tab may already hold a newer token.
+      const current = this.readTokens();
+      if (current && current.access_token !== accessToken) {
+        return this.request<T>(path, { ...options, accessToken: current.access_token });
+      }
+      let session: BacletSession;
+      try {
+        session = await this.refreshSession();
+      } catch (refreshError) {
+        if (isRejected(refreshError)) this.clearSession();
+        throw refreshError;
+      }
       return this.request<T>(path, { ...options, accessToken: session.tokens.access_token });
     }
   }
 
+  /** Identifies whose data this client reads, so cached rows and queued writes never cross users. */
+  get dataScope(): string {
+    if (this.secretKey) return `${this.publishableKey}#admin`;
+    const userID = parseUser(this.tokenStorage.getItem(this.userKey))?.id;
+    return userID ? `${this.publishableKey}#${userID}` : this.publishableKey;
+  }
+
   async dataRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    // A secret key acts as the project's admin, so it replaces the signed-in user.
+    if (this.secretKey) return this.request<T>(path, { ...options, accessToken: this.secretKey });
     return this.storageRequest<T>(path, options);
   }
 

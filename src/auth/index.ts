@@ -7,6 +7,8 @@ import type {
   BacletSession,
   BacletUser,
   GoogleSignInOptions,
+  OAuthProvider,
+  OAuthSignInOptions,
 } from "../index.js";
 
 export type Auth = BacletAuth;
@@ -50,8 +52,33 @@ export function signInWithGoogle(
   return auth.signInWithGoogle(options);
 }
 
-export function handleOAuthRedirect(auth: Auth): Promise<BacletSession | null> {
-  return auth.handleOAuthRedirect();
+/** Signs in with Google, Apple, Facebook, GitHub, Microsoft, X, Yahoo or your own OpenID provider. */
+export function signInWithProvider(
+  auth: Auth,
+  provider: OAuthProvider,
+  options: OAuthSignInOptions = {},
+): Promise<string> {
+  return auth.signInWithProvider(provider, options);
+}
+
+export function getAuthorizationURL(
+  auth: Auth,
+  provider: OAuthProvider,
+  options: OAuthSignInOptions = {},
+): Promise<string> {
+  return auth.getAuthorizationURL(provider, options);
+}
+
+export function handleOAuthRedirect(auth: Auth, url?: string): Promise<BacletSession | null> {
+  return auth.handleOAuthRedirect(url);
+}
+
+export function sendPhoneCode(auth: Auth, phone: string): Promise<void> {
+  return auth.sendPhoneCode(phone);
+}
+
+export function signInWithPhone(auth: Auth, phone: string, code: string): Promise<BacletSession> {
+  return auth.signInWithPhone(phone, code);
 }
 
 export function signOut(auth: Auth): Promise<void> {

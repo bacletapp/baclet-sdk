@@ -118,8 +118,8 @@ const baclet = createBacletClient({
 | `apiUrl` | `string` | required | Base BACLET API URL. `https://` is added when omitted; a trailing `/v1` is removed automatically. |
 | `publishableKey` | `string` | required | Your project publishable key. Safe to use in browser bundles. |
 | `storageBucket` | `string` | `undefined` | Default bucket for storage methods. Required unless a `bucket` is passed per call. |
-| `secretKey` | `string` | `undefined` | Optional server-side key. Validated when provided; omit it from browser code. |
-| `storage` | `StorageLike \| null` | `localStorage`, or memory | Custom key/value store. Pass `null` to force in-memory storage. |
+| `secretKey` | `string` | `undefined` | Server-only admin key for database calls. It skips table access rules. The SDK throws if you use it in a browser. |
+| `storage` | `StorageLike \| null` | `localStorage`, or memory | Custom key/value store. Pass `null` to keep the session in this client's own memory. |
 | `autoRefresh` | `boolean` | `true` | Refresh the session automatically when `getSession()` sees an expired access token. |
 | `fetch` | `typeof fetch` | `globalThis.fetch` | Custom fetch implementation for non-standard runtimes. |
 
@@ -185,39 +185,36 @@ await resetPassword(auth, tokenFromEmail, "a-new-strong-password");
 | `forgotPassword(auth, email)` | `{ message }` |
 | `resetPassword(auth, token, password)` | `{ message }` |
 
-### Google sign-in
+### Google, Apple and other providers
+
+Works with `google`, `apple`, `facebook`, `github`, `microsoft`, `twitter`, `yahoo` and `oidc`. Turn the provider on in the dashboard first, and add your address to Allowed redirect URLs.
 
 ```ts
-import { signInWithGoogle } from "@baclet/sdk/auth";
+import { handleOAuthRedirect, signInWithProvider } from "@baclet/sdk/auth";
 
-// Redirect the browser to Google and return the generated URL.
-const url = await signInWithGoogle(auth, {
-  redirectTo: window.location.origin + window.location.pathname,
+// Sends the browser to the provider.
+await signInWithProvider(auth, "github", {
+  redirectTo: "https://shop.example.com/signed-in",
 });
-```
 
-On your callback page, or on app startup for a single-page app:
-
-```ts
-import { handleOAuthRedirect } from "@baclet/sdk/auth";
-
+// On the page they return to
 const session = await handleOAuthRedirect(auth);
 ```
 
-`handleOAuthRedirect()` reads tokens from the URL fragment, clears the fragment from browser history, persists the session, and returns it. If the provider reports an error, it clears local session state and throws a `BacletError`.
+`handleOAuthRedirect()` swaps the one-time code in the URL for a session, removes it from browser history and returns the session. It returns `null` when the URL holds no sign-in. If the provider reports an error, it throws a `BacletError` with the reason in `error.details.reason`.
 
-Use `getGoogleAuthorizationURL()` when you want to handle navigation yourself:
+To handle navigation yourself, use `getAuthorizationURL(auth, "github", { redirectTo })`. The page that finishes the sign-in must run in the same browser that asked for the URL. `signInWithGoogle()` still works and is the same as `signInWithProvider(auth, "google")`.
+
+### Phone
 
 ```ts
-import { getGoogleAuthorizationURL } from "@baclet/sdk/auth";
+import { sendPhoneCode, signInWithPhone } from "@baclet/sdk/auth";
 
-const url = await getGoogleAuthorizationURL(auth, {
-  redirectTo: "/dashboard",
-});
-window.location.assign(url);
+await sendPhoneCode(auth, "+2348012345678");
+const session = await signInWithPhone(auth, "+2348012345678", "123456");
 ```
 
-Pass `redirect: false` to `signInWithGoogle()` to receive the URL without navigating.
+Needs a Twilio Verify service, set up in the dashboard.
 
 ---
 
@@ -229,7 +226,7 @@ import {
   equalTo,
   get,
   getDatabase,
-  limitToLast,
+  limitToFirst,
   onValue,
   orderByChild,
   push,
@@ -247,7 +244,7 @@ const products = query(
   ref(db, "products"),
   orderByChild("category"),
   equalTo("shoes"),
-  limitToLast(20),
+  limitToFirst(20),
 );
 
 const snapshot = await get(products);
@@ -267,6 +264,8 @@ await runTransaction(ref(db, `products/${id}`), (current) => ({
   stock: Number(current?.stock ?? 0) - 1,
 }));
 ```
+
+To sort newest first, use `orderByChild("createdAt", "desc")`. `limitToFirst(20)` returns at most 20 rows. `limitToLast` is the older name for the same limit. `get()` on a missing row returns a snapshot whose `exists()` is `false`, and `set()` changes only the fields you pass when the row exists.
 
 Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It replays pending writes when the browser reconnects. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
 
@@ -307,6 +306,38 @@ await client.storage.remove({ key: object.key });
 `upload()` requests a short-lived provider URL from BACLET, sends the file bytes directly to the provider, then records the object metadata. File bytes never pass through the BACLET API. You can pass `bucket` to an individual storage call to override the configured bucket.
 
 Available methods: `upload()`, `download()`, `signedURL()`, `info()`, `list()`, `remove()`, `copy()`, and `move()`.
+
+---
+
+## Functions
+
+Call your own server code by name. You host the function, and BACLET checks the caller, signs the request and logs it.
+
+```ts
+import { getFunctions, httpsCallable } from "@baclet/sdk/functions";
+
+const checkout = httpsCallable<{ orderId: string }, { reference: string }>(
+  getFunctions(client),
+  "checkout",
+);
+const { data } = await checkout({ orderId });
+```
+
+The function itself, for example in a Next.js route:
+
+```ts
+import { createFunction, FunctionError } from "@baclet/sdk/functions/server";
+
+export const POST = createFunction(
+  process.env.BACLET_FUNCTION_SECRET,
+  async (data: { orderId: string }, { user }) => {
+    if (!data.orderId) throw new FunctionError("orderId is required");
+    return { reference: `${user!.id}-${data.orderId}` };
+  },
+);
+```
+
+Add the function's URL in the dashboard under Functions to get its signing secret. `createFunction()` refuses requests without a valid signature. On Express and other Node servers, use `handleFunction()` with the raw body.
 
 ---
 
@@ -364,7 +395,32 @@ export async function getCurrentUser(accessToken: string) {
 }
 ```
 
-Passing `storage: null` prevents server processes from sharing session state through a global memory store.
+Every client without browser storage keeps its session in its own memory. On a server, create a new client per request if you sign users in: `initializeBaclet()` returns one shared client, so every request using it would share one session.
+
+---
+
+### Admin access from your server
+
+Use the secret key for work no single user should do, such as marking an order as paid after a payment webhook. It reaches every row of every table, including locked ones, so check who is asking before you use it.
+
+```ts
+import { createBacletClient } from "@baclet/sdk";
+import { getDatabase, ref, update } from "@baclet/sdk/database";
+
+const admin = createBacletClient({
+  apiUrl: process.env.BACLET_API_URL!,
+  publishableKey: process.env.BACLET_PUBLISHABLE_KEY!,
+  secretKey: process.env.BACLET_SECRET_KEY!,
+  storage: null,
+});
+
+await update(ref(getDatabase(admin), `orders/${orderId}`), { status: "paid" });
+```
+
+- It works for database calls only. Storage and auth calls still use the signed-in user.
+- Rows it creates have no owner unless you set `ownerId`, so users cannot see them in a `private` table.
+- `onValue` polls instead of streaming.
+- Failed writes throw; they are not queued.
 
 ---
 
@@ -428,11 +484,14 @@ import {
   getAuth,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
-  signInWithGoogle,
+  signInWithProvider,
+  signInWithPhone,
   handleOAuthRedirect,
 } from "@baclet/sdk/auth";
 import { getDatabase, ref, onValue } from "@baclet/sdk/database";
 import { getStorage, ref as storageRef, uploadBytes } from "@baclet/sdk/storage";
+import { getFunctions, httpsCallable } from "@baclet/sdk/functions";
+import { createFunction, FunctionError } from "@baclet/sdk/functions/server";
 import { subscribeSnapshot } from "@baclet/sdk/realtime";
 import { clearDatabaseCache, enableDatabasePersistence } from "@baclet/sdk/cache";
 ```
@@ -444,7 +503,7 @@ import { clearDatabaseCache, enableDatabasePersistence } from "@baclet/sdk/cache
 ## Security notes
 
 - Use `publishableKey` in client applications. It is designed to be public.
-- Do not bundle `secretKey` into browser code.
+- Never put `secretKey` in browser code, a mobile app, a URL or version control. If it leaks, rotate it in the dashboard; the old key stops working at once.
 - Sessions are stored under `baclet:<project-id>:tokens` and `baclet:<project-id>:user`.
 - Provide a custom `storage` implementation when your environment needs encrypted, persisted, or scoped storage.
 - Always call `handleOAuthRedirect()` before rendering protected UI on your OAuth callback route.

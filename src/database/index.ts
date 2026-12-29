@@ -21,7 +21,7 @@ export interface DatabaseReference {
 }
 
 export interface QueryConstraint {
-  readonly kind: "orderByChild" | "equalTo" | "startAfter" | "limitToLast";
+  readonly kind: "orderByChild" | "equalTo" | "startAfter" | "limitToFirst" | "limitToLast";
   readonly field?: string;
   readonly value?: unknown;
 }
@@ -43,12 +43,15 @@ export interface WriteResult {
 
 type RecordValue = Record<string, unknown>;
 
+/** The most rows the API returns in one request. */
+const PAGE_SIZE = 1000;
+
 const clients = new Map<string, BacletClient>();
 const listeners = new Map<string, Set<(snapshot: DataSnapshot) => void>>();
 const flushing = new Set<string>();
 
 export function getDatabase(client: BacletClient = getBaclet()): Database {
-  clients.set(client.publishableKey, client);
+  if (typeof window !== "undefined") clients.set(client.dataScope, client);
   return { client };
 }
 
@@ -56,8 +59,9 @@ export function ref(database: Database, path: string): DatabaseReference {
   return { database, path: path.replace(/^\/+|\/+$/g, "") };
 }
 
-export function orderByChild(field: string): QueryConstraint {
-  return { kind: "orderByChild", field };
+/** Sorts by a field. Pass "desc" for the largest or newest rows first. */
+export function orderByChild(field: string, direction: "asc" | "desc" = "asc"): QueryConstraint {
+  return { kind: "orderByChild", field, value: direction };
 }
 
 export function equalTo(value: unknown): QueryConstraint {
@@ -68,6 +72,15 @@ export function startAfter(value: unknown): QueryConstraint {
   return { kind: "startAfter", value };
 }
 
+/** Returns at most this many rows, from the start of the order. */
+export function limitToFirst(limit: number): QueryConstraint {
+  return { kind: "limitToFirst", value: limit };
+}
+
+/**
+ * The original name of `limitToFirst`, kept because existing apps use it. It does not reverse
+ * the order. For the newest rows use `orderByChild("createdAt", "desc")` with `limitToFirst`.
+ */
 export function limitToLast(limit: number): QueryConstraint {
   return { kind: "limitToLast", value: limit };
 }
@@ -108,6 +121,7 @@ function queryParams(reference: Query): Record<string, string> {
   for (const constraint of reference.constraints) {
     if (constraint.kind === "orderByChild" && constraint.field) {
       params.orderBy = constraint.field;
+      if (constraint.value === "desc") params.desc = "true";
     }
     if (constraint.kind === "equalTo" && constraint.value !== undefined) {
       params.equalTo = String(constraint.value);
@@ -115,7 +129,7 @@ function queryParams(reference: Query): Record<string, string> {
     if (constraint.kind === "startAfter" && constraint.value !== undefined) {
       params.cursor = String(constraint.value);
     }
-    if (constraint.kind === "limitToLast" && constraint.value !== undefined) {
+    if (constraint.kind === "limitToFirst" || constraint.kind === "limitToLast") {
       params.limit = String(constraint.value);
     }
   }
@@ -128,7 +142,7 @@ function queryKey(
   reference: DatabaseReference,
   params: Record<string, string> = {},
 ): string {
-  return `${database.client.publishableKey}|${reference.path}|${JSON.stringify(params)}`;
+  return `${database.client.dataScope}|${reference.path}|${JSON.stringify(params)}`;
 }
 
 function makeSnapshot(
@@ -168,7 +182,14 @@ function createKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  // randomUUID is missing on plain http pages and in React Native, but keys must still be UUIDs.
+  return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (digit) => {
+    const random =
+      typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function"
+        ? crypto.getRandomValues(new Uint8Array(1))[0]
+        : Math.floor(Math.random() * 256);
+    return (Number(digit) ^ (random & (15 >> (Number(digit) / 4)))).toString(16);
+  });
 }
 
 function emit(key: string, value: unknown, fromCache: boolean): void {
@@ -211,7 +232,8 @@ async function flushPendingWrites(clientKey: string): Promise<void> {
   try {
     for (const pending of listPendingWrites(clientKey)) {
       const client = clients.get(clientKey);
-      if (!client) continue;
+      // Someone else may have signed in since. Their account must not send this write.
+      if (!client || client.dataScope !== clientKey) break;
       try {
         await client.dataRequest(pending.path, {
           method: pending.method,
@@ -228,6 +250,12 @@ async function flushPendingWrites(clientKey: string): Promise<void> {
   }
 }
 
+/** Sends writes that the client's current user queued while offline. */
+export function flushDatabaseWrites(client: BacletClient = getBaclet()): void {
+  clients.set(client.dataScope, client);
+  void flushPendingWrites(client.dataScope);
+}
+
 async function withOfflineWrite<T>(
   database: Database,
   reference: DatabaseReference,
@@ -237,13 +265,15 @@ async function withOfflineWrite<T>(
   key: string,
   send: () => Promise<T>,
 ): Promise<T | WriteResult> {
+  const scope = database.client.dataScope;
   try {
     return await send();
   } catch (error) {
-    if (!isNetworkError(error)) throw error;
+    // A server must know that a write failed, so only user clients queue it.
+    if (!isNetworkError(error) || database.client.secretKey || database.client.dataScope !== scope) throw error;
     const pending: PendingDatabaseWrite = {
       id: createKey(),
-      clientKey: database.client.publishableKey,
+      clientKey: scope,
       method,
       path,
       body,
@@ -251,7 +281,7 @@ async function withOfflineWrite<T>(
     };
     enqueuePendingWrite(pending);
     optimisticApply(database, reference, method, body, key);
-    void flushPendingWrites(database.client.publishableKey);
+    flushDatabaseWrites(database.client);
     return { key };
   }
 }
@@ -262,16 +292,31 @@ export async function get(reference: DatabaseReference | Query): Promise<DataSna
   const queryString = new URLSearchParams({ path: collection, ...params }).toString();
 
   if (key) {
-    const result = await reference.database.client.dataRequest<{ record: RecordValue }>(
-      `${basePath(reference.database)}/rows/${encodeURIComponent(key)}?${queryString}`,
-    );
-    return makeSnapshot(result.record, key);
+    try {
+      const result = await reference.database.client.dataRequest<{ record: RecordValue }>(
+        `${basePath(reference.database)}/rows/${encodeURIComponent(key)}?${queryString}`,
+      );
+      return makeSnapshot(result.record, key);
+    } catch (error) {
+      if (isBacletStatus(error, 404)) return makeSnapshot(null, key);
+      throw error;
+    }
   }
 
-  const result = await reference.database.client.dataRequest<{ records: RecordValue[] }>(
-    `${basePath(reference.database)}/rows?${queryString}`,
-  );
-  return snapshotFromRecords(result.records);
+  // Without a limit the caller wants every row, so read them page by page.
+  const records: RecordValue[] = [];
+  for (;;) {
+    const page = new URLSearchParams(queryString);
+    if (!params.limit) {
+      page.set("limit", String(PAGE_SIZE));
+      page.set("offset", String(records.length));
+    }
+    const result = await reference.database.client.dataRequest<{ records: RecordValue[] }>(
+      `${basePath(reference.database)}/rows?${page.toString()}`,
+    );
+    records.push(...result.records);
+    if (params.limit || result.records.length < PAGE_SIZE) return snapshotFromRecords(records);
+  }
 }
 
 export async function set(
@@ -384,6 +429,12 @@ export async function runTransaction(
     const body = { path: collection, key, value: next, ifVersion: version };
 
     try {
+      if (current === null) {
+        return await reference.database.client.dataRequest<WriteResult>(
+          `${basePath(reference.database)}/rows`,
+          { method: "POST", body: { path: collection, key, value: next } },
+        );
+      }
       return await reference.database.client.dataRequest<WriteResult>(
         `${basePath(reference.database)}/transactions`,
         { method: "POST", body },
@@ -404,6 +455,7 @@ export function onValue(
 ): () => void {
   const database = reference.database;
   const params = isQuery(reference) ? queryParams(reference) : {};
+  const scope = database.client.dataScope;
   const key = queryKey(database, reference, params);
   const normalized: Query = isQuery(reference)
     ? reference
@@ -412,28 +464,41 @@ export function onValue(
   if (!listeners.has(key)) listeners.set(key, new Set());
   listeners.get(key)?.add(callback);
 
+  const { key: rowKey } = splitReference(reference);
   const cached = getCachedSnapshot<unknown>(key);
-  if (cached !== undefined) callback(makeSnapshot(cached, null, true));
+  if (cached !== undefined) callback(makeSnapshot(cached, rowKey || null, true));
+
+  const fetchSnapshot = async () => (await get(normalized)).val();
 
   const unsubscribe = subscribeSnapshot({
     apiUrl: database.client.apiUrl,
     projectID: database.client.projectID,
     publishableKey: database.client.publishableKey,
-    path: splitReference(reference).collection,
+    path: reference.path,
     params,
+    parse: (message) => {
+      const records = message as RecordValue[];
+      if (rowKey) return records[0] ?? null;
+      // The stream carries one page. A bigger table is read in full instead.
+      if (!params.limit && records.length >= PAGE_SIZE) return fetchSnapshot();
+      return snapshotFromRecords(records).val();
+    },
     getToken: async () => {
       const session = await database.client.getSession();
       return session?.tokens.access_token ?? null;
     },
-    fetchSnapshot: async () => {
-      const snapshot = await get(normalized);
-      return snapshot.val();
-    },
+    fetchSnapshot,
     onSnapshot: (value) => {
+      if (database.client.dataScope !== scope) {
+        // The user changed, so these rows must not reach the previous user's cache or listeners.
+        callback(makeSnapshot(value));
+        return;
+      }
       setCachedSnapshot(key, value);
       emit(key, value, false);
     },
     onError,
+    pollOnly: Boolean(database.client.secretKey),
   });
 
   return () => {
@@ -444,6 +509,6 @@ export function onValue(
 
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => {
-    for (const clientKey of clients.keys()) void flushPendingWrites(clientKey);
+    for (const client of new Set(clients.values())) flushDatabaseWrites(client);
   });
 }

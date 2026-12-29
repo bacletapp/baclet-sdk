@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import test from "node:test";
 import { BacletClient, getAuth, getBaclet, initializeBaclet } from "../dist/index.js";
+import { clearDatabaseCache } from "../dist/cache/index.js";
+import { createFunction, FunctionError } from "../dist/functions/server.js";
+import { getFunctions, httpsCallable } from "../dist/functions/index.js";
+import { flushDatabaseWrites, get, getDatabase, onValue, ref, update } from "../dist/database/index.js";
 
 const publishableKey = "pb_11111111-1111-1111-1111-111111111111_abcdef1234567890";
 const projectID = "11111111-1111-1111-1111-111111111111";
@@ -383,4 +388,336 @@ test("storage methods require a configured or explicit bucket", async () => {
   });
 
   await assert.rejects(() => client.storage.list({}), /storage bucket is required/);
+});
+
+const secretKey = `sk_${"s".repeat(43)}`;
+
+test("a secret key is sent for database calls only, ahead of any user session", async () => {
+  const sent = [];
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  const client = new BacletClient({
+    apiUrl,
+    publishableKey,
+    secretKey,
+    storageBucket: "app-bucket",
+    storage,
+    fetch: async (url, init) => {
+      sent.push([new URL(String(url)), init.headers.Authorization]);
+      return jsonResponse({ key: "1", objects: [] });
+    },
+  });
+  await update(ref(getDatabase(client), "orders/1"), { status: "paid" });
+  await client.storage.list({});
+
+  assert.equal(sent[0][1], `Bearer ${secretKey}`);
+  assert.equal(sent[1][1], "Bearer access-token");
+  assert.ok(sent.every(([url]) => !url.href.includes(secretKey)));
+});
+
+test("a user's queued write is never replayed with the secret key", async () => {
+  const adminCalls = [];
+  const admin = new BacletClient({
+    apiUrl, publishableKey, secretKey, storage: createStorage(),
+    fetch: async (url, init) => { adminCalls.push(init.method); return jsonResponse({ key: "1" }); },
+  });
+  let userCalls = 0;
+  const userClient = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async () => { userCalls += 1; throw new TypeError("offline"); },
+  });
+  const userDatabase = getDatabase(userClient);
+  getDatabase(admin);
+  await update(ref(userDatabase, "orders/1"), { status: "paid" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.equal(adminCalls.length, 0);
+  assert.equal(userCalls, 2);
+});
+
+test("a failed secret key write throws instead of being queued", async () => {
+  const client = new BacletClient({
+    apiUrl, publishableKey, secretKey, storage: createStorage(),
+    fetch: async () => { throw new TypeError("offline"); },
+  });
+  await assert.rejects(() => update(ref(getDatabase(client), "orders/1"), { status: "paid" }), /offline/);
+});
+
+test("onValue with a secret key polls and does not share its rows with user clients", async () => {
+  const originalEventSource = globalThis.EventSource;
+  globalThis.EventSource = class { constructor() { throw new Error("must not stream"); } };
+  try {
+    const admin = new BacletClient({
+      apiUrl, publishableKey, secretKey, storage: createStorage(),
+      fetch: async () => jsonResponse({ records: [{ key: "1", card: "private" }] }),
+    });
+    await new Promise((resolve, reject) => {
+      const stop = onValue(ref(getDatabase(admin), "payments"), () => { setTimeout(() => { stop(); resolve(); }); }, reject);
+    });
+    const seen = [];
+    globalThis.EventSource = undefined;
+    const userClient = new BacletClient({
+      apiUrl, publishableKey, storage: createStorage(),
+      fetch: async () => jsonResponse({ detail: "locked" }, 403),
+    });
+    const stop = onValue(ref(getDatabase(userClient), "payments"), (snapshot) => seen.push(snapshot.val()), () => {});
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    stop();
+    assert.deepEqual(seen, []);
+  } finally {
+    globalThis.EventSource = originalEventSource;
+  }
+});
+
+test("a secret key is refused in a browser", () => {
+  globalThis.window = {};
+  globalThis.document = {};
+  try {
+    assert.throws(() => new BacletClient({ apiUrl, publishableKey, secretKey }), /browser/);
+  } finally {
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});
+
+const otherUser = { ...user, id: "33333333-3333-3333-3333-333333333333", email: "other@example.com" };
+
+function signInFetch(account, onData) {
+  return async (url, init) => {
+    if (String(url).endsWith("/login")) {
+      return jsonResponse({ user: account, tokens: { ...tokens, access_token: `token-${account.id}` } });
+    }
+    return onData(init);
+  };
+}
+
+for (const storage of [null, undefined]) {
+  test(`server clients keep their own sessions with storage: ${storage}`, async () => {
+    const options = { apiUrl, publishableKey, storage, fetch: signInFetch(user, () => jsonResponse({})) };
+    const first = new BacletClient(options);
+    const second = new BacletClient(options);
+    await first.auth.signIn({ email: user.email, password: "password" });
+
+    assert.equal((await first.auth.getSession())?.user.id, user.id);
+    assert.equal(await second.auth.getSession(), null);
+  });
+}
+
+test("one user's cached rows are not shown to another user", async () => {
+  const first = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: signInFetch(user, () => jsonResponse({ records: [{ key: "1", note: "first user's" }] })),
+  });
+  const second = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: signInFetch(otherUser, () => jsonResponse({ records: [] })),
+  });
+  await first.auth.signIn({ email: "a", password: "b" });
+  await second.auth.signIn({ email: "a", password: "b" });
+  await new Promise((resolve, reject) => {
+    const stop = onValue(ref(getDatabase(first), "notes"), () => { setTimeout(() => { stop(); resolve(); }); }, reject);
+  });
+  const seen = [];
+  const stop = onValue(ref(getDatabase(second), "notes"), (snapshot) => seen.push(snapshot.val()));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  stop();
+  assert.ok(seen.length > 0);
+  assert.ok(seen.every((value) => Object.keys(value).length === 0), JSON.stringify(seen));
+});
+
+test("one user's queued write is not sent as another user", async () => {
+  const secondCalls = [];
+  const first = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: signInFetch(user, () => { throw new TypeError("offline"); }),
+  });
+  const second = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: signInFetch(otherUser, (init) => { secondCalls.push(init.method); return jsonResponse({ key: "1" }); }),
+  });
+  await first.auth.signIn({ email: "a", password: "b" });
+  await second.auth.signIn({ email: "a", password: "b" });
+  const database = getDatabase(first);
+  getDatabase(second);
+  await update(ref(database, "notes/1"), { note: "mine" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(secondCalls, []);
+});
+
+test("a queued write waits for its own user after an account switch", async () => {
+  clearDatabaseCache();
+  let online = false;
+  let account = user;
+  const sent = [];
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/login")) return jsonResponse({ user: account, tokens: { ...tokens, access_token: `token-${account.id}` } });
+      if (!online) throw new TypeError("offline");
+      sent.push([init.headers.Authorization, JSON.parse(init.body).value.note]);
+      return jsonResponse({ key: "1" });
+    },
+  });
+  const database = getDatabase(client);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  await client.auth.signIn({ email: "a", password: "b" });
+  await update(ref(database, "drafts/1"), { note: "from first" });
+  await settle();
+  account = otherUser;
+  await client.auth.signIn({ email: "a", password: "b" });
+  await update(ref(database, "drafts/2"), { note: "from second" });
+  await settle();
+  online = true;
+  flushDatabaseWrites(client);
+  await settle();
+  assert.deepEqual(sent, [[`Bearer token-${otherUser.id}`, "from second"]]);
+  account = user;
+  await client.auth.signIn({ email: "a", password: "b" });
+  flushDatabaseWrites(client);
+  await settle();
+  assert.deepEqual(sent[1], [`Bearer token-${user.id}`, "from first"]);
+});
+
+function expiredStorage() {
+  const storage = createStorage();
+  storage.setItem(`baclet:${projectID}:tokens`, JSON.stringify(tokens));
+  storage.setItem(`baclet:${projectID}:user`, JSON.stringify(user));
+  storage.setItem(`baclet:${projectID}:expires_at`, String(Date.now() - 1000));
+  return storage;
+}
+
+test("many callers share one token refresh", async () => {
+  let refreshes = 0;
+  const client = new BacletClient({
+    apiUrl, publishableKey, storageBucket: "b", storage: expiredStorage(),
+    fetch: async (url, init) => {
+      if (String(url).endsWith("/refresh")) {
+        refreshes += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return jsonResponse({ user, tokens: { ...tokens, access_token: "new", refresh_token: "new-refresh" } });
+      }
+      return init.headers.Authorization === "Bearer new" ? jsonResponse({ objects: [] }) : jsonResponse({}, 401);
+    },
+  });
+  await Promise.all([client.auth.getSession(), client.auth.getSession(), client.storage.list({ prefix: "a" }), client.storage.list({ prefix: "b" })]);
+  assert.equal(refreshes, 1);
+});
+
+for (const [name, fail] of [
+  ["offline", () => { throw new TypeError("offline"); }],
+  ["when the server is busy", () => jsonResponse({ detail: "busy" }, 429)],
+]) {
+  test(`users stay signed in ${name}`, async () => {
+    const storage = expiredStorage();
+    const client = new BacletClient({ apiUrl, publishableKey, storage, fetch: async () => fail() });
+    assert.equal((await client.auth.getSession())?.user.id, user.id);
+    assert.ok(storage.getItem(`baclet:${projectID}:tokens`));
+  });
+}
+
+test("a rejected session signs the user out", async () => {
+  const client = new BacletClient({ apiUrl, publishableKey, storage: expiredStorage(), fetch: async () => jsonResponse({}, 401) });
+  assert.equal(await client.auth.getSession(), null);
+});
+
+test("onAuthStateChanged reports the current state once", async () => {
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch: async () => jsonResponse({}) });
+  const seen = [];
+  client.auth.onAuthStateChanged((session) => seen.push(session));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(seen, [null]);
+});
+
+test("provider sign-in swaps a one-time code using the saved verifier", async () => {
+  const calls = [];
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async (url, init) => {
+      calls.push([new URL(String(url)), init]);
+      return String(url).includes("/providers/") ? jsonResponse({ url: "https://github.com/login" }) : jsonResponse({ user, tokens });
+    },
+  });
+  assert.equal(await client.auth.signInWithProvider("github", { redirectTo: "com.example.shop://callback" }), "https://github.com/login");
+  const challenge = calls[0][0].searchParams.get("code_challenge");
+  assert.equal(calls[0][0].pathname, `/v1/auth/${projectID}/providers/github/url`);
+  const session = await client.auth.handleOAuthRedirect("com.example.shop://callback#auth=success&code=one-time&provider=github");
+  const body = JSON.parse(calls[1][1].body);
+  assert.equal(session.user.id, user.id);
+  assert.equal(body.code, "one-time");
+  assert.equal(createHash("sha256").update(body.code_verifier).digest("base64url"), challenge);
+  await assert.rejects(() => client.auth.handleOAuthRedirect("com.example.shop://callback#auth=success&code=replayed"), /somewhere else/);
+  await assert.rejects(() => client.auth.handleOAuthRedirect("https://x.example/#auth=error&reason=account_exists"), /already exists/);
+});
+
+test("get reads every page and treats a missing row as empty", async () => {
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async (url) => {
+      const { pathname, searchParams } = new URL(String(url));
+      if (!pathname.endsWith("/rows")) return jsonResponse({ detail: "record not found" }, 404);
+      const offset = Number(searchParams.get("offset"));
+      const count = Math.min(1000, 2300 - offset);
+      return jsonResponse({ records: Array.from({ length: count }, (_, i) => ({ key: `k${offset + i}` })) });
+    },
+  });
+  const database = getDatabase(client);
+  assert.equal(Object.keys((await get(ref(database, "items"))).val()).length, 2300);
+  const missing = await get(ref(database, "items/nope"));
+  assert.equal(missing.exists(), false);
+});
+
+test("onValue has one shape, and streams again after its token expires", async () => {
+  const sources = [];
+  const original = globalThis.EventSource;
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; this.handlers = {}; sources.push(this); }
+    addEventListener(name, handler) { this.handlers[name] = handler; }
+    close() { this.closed = true; }
+    send(records) { this.handlers.snapshot({ data: JSON.stringify(records) }); }
+  };
+  try {
+    const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch: async () => jsonResponse({ records: [] }) });
+    const seen = [];
+    const stop = onValue(ref(getDatabase(client), "stream_items"), (snapshot) => seen.push(snapshot.val()));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    sources[0].send([{ key: "a", n: 1 }]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(seen.at(-1), { a: { key: "a", n: 1 } });
+    sources[0].onerror();
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(sources.length, 2);
+    sources[1].send([{ key: "a", n: 2 }]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(seen.at(-1).a.n, 2);
+    stop();
+    assert.ok(sources[1].closed);
+  } finally {
+    globalThis.EventSource = original;
+  }
+});
+
+test("functions: the client calls by name and the server verifies the signature", async () => {
+  const secret = "fn_secret";
+  const sign = (body, at = Math.floor(Date.now() / 1000)) => `t=${at},v1=${createHmac("sha256", secret).update(`${at}.${body}`).digest("hex")}`;
+  const greet = createFunction(secret, (data, context) => {
+    if (!data.name) throw new FunctionError("name is required", 422);
+    return { hello: data.name, by: context.user?.id ?? null };
+  });
+  const send = (body, signature) => greet(new Request("https://shop.example/api/greet", { method: "POST", body, headers: { "x-baclet-signature": signature } }));
+  const body = JSON.stringify({ data: { name: "Ada" }, context: { user: { id: "u1" } } });
+  assert.deepEqual(await (await send(body, sign(body))).json(), { hello: "Ada", by: "u1" });
+  assert.equal((await send(body.replace("Ada", "Eve"), sign(body))).status, 401);
+  assert.equal((await send(body, sign(body, 1000))).status, 401);
+  const empty = JSON.stringify({ data: {}, context: { user: null } });
+  const refused = await send(empty, sign(empty));
+  assert.equal(refused.status, 422);
+  assert.deepEqual(await refused.json(), { error: "name is required" });
+
+  let sent;
+  const client = new BacletClient({
+    apiUrl, publishableKey, secretKey, storage: createStorage(),
+    fetch: async (url, init) => { sent = [new URL(String(url)).pathname, init.headers.Authorization, init.body]; return jsonResponse({ result: { ok: true } }); },
+  });
+  assert.deepEqual(await httpsCallable(getFunctions(client), "greet")({ name: "Ada" }), { data: { ok: true } });
+  assert.deepEqual(sent, [`/v1/projects/${projectID}/functions/greet`, `Bearer ${secretKey}`, '{"data":{"name":"Ada"}}']);
 });

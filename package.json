@@ -1,6 +1,6 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "BACLET users database SDK for browsers and servers",
   "homepage": "https://baclet.app",
   "repository": {
@@ -37,6 +37,14 @@
     "./cache": {
       "types": "./dist/cache/index.d.ts",
       "import": "./dist/cache/index.js"
+    },
+    "./functions": {
+      "types": "./dist/functions/index.d.ts",
+      "import": "./dist/functions/index.js"
+    },
+    "./functions/server": {
+      "types": "./dist/functions/server.d.ts",
+      "import": "./dist/functions/server.js"
     }
   },
   "files": [

@@ -1,4 +1,4 @@
-import type { AuthCapabilities, AuthStateListener, BacletAuth, BacletClient, BacletSession, BacletUser, GoogleSignInOptions } from "../index.js";
+import type { AuthCapabilities, AuthStateListener, BacletAuth, BacletClient, BacletSession, BacletUser, GoogleSignInOptions, OAuthProvider, OAuthSignInOptions } from "../index.js";
 export type Auth = BacletAuth;
 export declare function getAuth(client?: BacletClient): Auth;
 export declare function signInWithEmailAndPassword(auth: Auth, email: string, password: string): Promise<BacletSession>;
@@ -6,7 +6,12 @@ export declare function createUserWithEmailAndPassword(auth: Auth, email: string
 export declare function signInAnonymously(auth: Auth): Promise<BacletSession>;
 export declare function getGoogleAuthorizationURL(auth: Auth, options?: GoogleSignInOptions): Promise<string>;
 export declare function signInWithGoogle(auth: Auth, options?: GoogleSignInOptions): Promise<string>;
-export declare function handleOAuthRedirect(auth: Auth): Promise<BacletSession | null>;
+/** Signs in with Google, Apple, Facebook, GitHub, Microsoft, X, Yahoo or your own OpenID provider. */
+export declare function signInWithProvider(auth: Auth, provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+export declare function getAuthorizationURL(auth: Auth, provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+export declare function handleOAuthRedirect(auth: Auth, url?: string): Promise<BacletSession | null>;
+export declare function sendPhoneCode(auth: Auth, phone: string): Promise<void>;
+export declare function signInWithPhone(auth: Auth, phone: string, code: string): Promise<BacletSession>;
 export declare function signOut(auth: Auth): Promise<void>;
 export declare function onAuthStateChanged(auth: Auth, listener: AuthStateListener): () => void;
 export declare function capabilities(auth: Auth): Promise<AuthCapabilities>;

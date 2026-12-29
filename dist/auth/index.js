@@ -17,8 +17,21 @@ export function getGoogleAuthorizationURL(auth, options = {}) {
 export function signInWithGoogle(auth, options = {}) {
     return auth.signInWithGoogle(options);
 }
-export function handleOAuthRedirect(auth) {
-    return auth.handleOAuthRedirect();
+/** Signs in with Google, Apple, Facebook, GitHub, Microsoft, X, Yahoo or your own OpenID provider. */
+export function signInWithProvider(auth, provider, options = {}) {
+    return auth.signInWithProvider(provider, options);
+}
+export function getAuthorizationURL(auth, provider, options = {}) {
+    return auth.getAuthorizationURL(provider, options);
+}
+export function handleOAuthRedirect(auth, url) {
+    return auth.handleOAuthRedirect(url);
+}
+export function sendPhoneCode(auth, phone) {
+    return auth.sendPhoneCode(phone);
+}
+export function signInWithPhone(auth, phone, code) {
+    return auth.signInWithPhone(phone, code);
 }
 export function signOut(auth) {
     return auth.signOut();
