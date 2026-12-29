@@ -13,6 +13,12 @@ export interface SubscribeSnapshotOptions<T> {
   pollOnly?: boolean;
   /** Turn a streamed message into a snapshot. By default the message is the snapshot. */
   parse?: (message: unknown) => T | Promise<T>;
+  /** Turn a message that holds only changed rows into a snapshot. Asks the server for such messages. */
+  parseChanges?: (message: unknown) => T | Promise<T>;
+  /** The stream's path under the project, `database/events` by default. */
+  endpoint?: string;
+  /** The name of the stream's messages, `snapshot` by default. */
+  event?: string;
 }
 
 const FIRST_RETRY_MS = 1000;
@@ -25,6 +31,7 @@ const LAST_RETRY_MS = 30_000;
 export function subscribeSnapshot<T>(options: SubscribeSnapshotOptions<T>): () => void {
   let closed = false;
   let last = "";
+  let queue: Promise<void> = Promise.resolve();
   let retryMs = FIRST_RETRY_MS;
   let source: EventSource | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -70,21 +77,25 @@ export function subscribeSnapshot<T>(options: SubscribeSnapshotOptions<T>): () =
     query.set("path", options.path);
     query.set("publishableKey", options.publishableKey);
     if (token) query.set("token", token);
+    if (options.parseChanges) query.set("changes", "1");
     source = new EventSource(
-      `${options.apiUrl}/v1/projects/${options.projectID}/database/events?${query.toString()}`,
+      `${options.apiUrl}/v1/projects/${options.projectID}/${options.endpoint ?? "database/events"}?${query.toString()}`,
     );
-    source.addEventListener("snapshot", (event) => {
+    const receive = (parse?: (message: unknown) => T | Promise<T>) => (event: Event) => {
       retryMs = FIRST_RETRY_MS;
       stopPolling();
-      void (async () => {
+      // One at a time and in order, because each change builds on the rows before it.
+      queue = queue.then(async () => {
         try {
           const message: unknown = JSON.parse((event as MessageEvent<string>).data);
-          deliver(options.parse ? await options.parse(message) : (message as T));
+          deliver(parse ? await parse(message) : (message as T));
         } catch (error) {
           if (!closed) options.onError?.(error);
         }
-      })();
-    });
+      });
+    };
+    source.addEventListener(options.event ?? "snapshot", receive(options.parse));
+    if (options.parseChanges) source.addEventListener("changes", receive(options.parseChanges));
     source.onerror = disconnected;
   };
 

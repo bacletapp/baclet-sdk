@@ -14,6 +14,13 @@ export function getDatabase(client = getBaclet()) {
 export function ref(database, path) {
     return { database, path: path.replace(/^\/+|\/+$/g, "") };
 }
+/**
+ * Keeps rows whose field matches. Use several to narrow further, and add `orderByChild` to sort
+ * by any field: `where("chatId", "==", id), orderByChild("createdAt", "desc")`.
+ */
+export function where(field, op, value) {
+    return { kind: "where", field, op, value };
+}
 /** Sorts by a field. Pass "desc" for the largest or newest rows first. */
 export function orderByChild(field, direction = "asc") {
     return { kind: "orderByChild", field, value: direction };
@@ -56,7 +63,15 @@ function basePath(database) {
 }
 function queryParams(reference) {
     const params = {};
+    const conditions = [];
     for (const constraint of reference.constraints) {
+        if (constraint.kind === "where") {
+            // A missing value must not silently widen the query.
+            if (constraint.value === undefined) {
+                throw new BacletError(`where("${constraint.field}") was given undefined.`, 400);
+            }
+            conditions.push([constraint.field, constraint.op, constraint.value]);
+        }
         if (constraint.kind === "orderByChild" && constraint.field) {
             params.orderBy = constraint.field;
             if (constraint.value === "desc")
@@ -72,16 +87,29 @@ function queryParams(reference) {
             params.limit = String(constraint.value);
         }
     }
+    if (conditions.length)
+        params.where = JSON.stringify(conditions);
     return params;
 }
 function queryKey(database, reference, params = {}) {
     return `${database.client.dataScope}|${reference.path}|${JSON.stringify(params)}`;
+}
+// Objects sort keys that look like numbers, so the order of a query's rows is kept beside them.
+const rowOrder = new WeakMap();
+function rowsOf(value, key) {
+    if (typeof value !== "object" || value === null)
+        return [];
+    if (key)
+        return [value];
+    // A copy, because apps often reverse or sort the list in place.
+    return [...(rowOrder.get(value) ?? Object.values(value))];
 }
 function makeSnapshot(value, key = null, fromCache = false) {
     return {
         key: () => key,
         val: () => value,
         exists: () => value !== null && value !== undefined,
+        list: () => rowsOf(value, key),
         fromCache,
     };
 }
@@ -92,6 +120,7 @@ function snapshotFromRecords(records, fromCache = false) {
         if (key)
             value[key] = record;
     }
+    rowOrder.set(value, records);
     return makeSnapshot(value, null, fromCache);
 }
 function isBacletStatus(error, status) {
@@ -112,11 +141,11 @@ function createKey() {
         return (Number(digit) ^ (random & (15 >> (Number(digit) / 4)))).toString(16);
     });
 }
-function emit(key, value, fromCache) {
+function emit(key, value, fromCache, rowKey = null) {
     const listenersForKey = listeners.get(key);
     if (!listenersForKey)
         return;
-    const snapshot = makeSnapshot(value, null, fromCache);
+    const snapshot = makeSnapshot(value, rowKey, fromCache);
     for (const listener of listenersForKey)
         listener(snapshot);
 }
@@ -132,12 +161,25 @@ function optimisticApply(database, reference, method, value, key) {
     }
     else if (method === "POST" || method === "PATCH") {
         next[key] = {
+            ...next[key],
             ...(typeof value === "object" && value !== null ? value : {}),
             key,
         };
     }
     setCachedSnapshot(baseKey, next);
     emit(baseKey, next, true);
+}
+async function sendPendingWrite(client, pending) {
+    try {
+        await client.dataRequest(pending.path, { method: pending.method, body: pending.body });
+    }
+    catch (error) {
+        // set() creates the row when it does not exist. Its body has the key, update()'s does not.
+        const creates = pending.method === "PATCH" && Boolean(pending.body?.key);
+        if (!creates || !isBacletStatus(error, 404))
+            throw error;
+        await client.dataRequest(pending.path.replace(/\/[^/]*$/, ""), { method: "POST", body: pending.body });
+    }
 }
 async function flushPendingWrites(clientKey) {
     if (flushing.has(clientKey))
@@ -150,10 +192,7 @@ async function flushPendingWrites(clientKey) {
             if (!client || client.dataScope !== clientKey)
                 break;
             try {
-                await client.dataRequest(pending.path, {
-                    method: pending.method,
-                    body: pending.body,
-                });
+                await sendPendingWrite(client, pending);
                 removePendingWrite(pending.id);
             }
             catch (error) {
@@ -190,7 +229,7 @@ async function withOfflineWrite(database, reference, method, path, body, key, se
             createdAt: Date.now(),
         };
         enqueuePendingWrite(pending);
-        optimisticApply(database, reference, method, body, key);
+        optimisticApply(database, reference, method, body.value, key);
         flushDatabaseWrites(database.client);
         return { key };
     }
@@ -245,8 +284,12 @@ export async function set(reference, value) {
     });
 }
 export async function push(reference, value) {
+    const { collection } = splitReference(reference);
     const key = createKey();
-    return set(ref(reference.database, `${reference.path}/${key}`), value);
+    const body = { path: collection, key, value };
+    const path = `${basePath(reference.database)}/rows`;
+    // The key is chosen here, so sending the same row twice cannot add it twice.
+    return withOfflineWrite(reference.database, reference, "POST", path, body, key, () => reference.database.client.dataRequest(path, { method: "POST", body }));
 }
 export async function update(reference, value) {
     const { collection, key } = splitReference(reference);
@@ -299,6 +342,81 @@ export async function runTransaction(reference, updater) {
     }
     throw new BacletError("Transaction failed after too many conflicts.", 409);
 }
+/** Puts changed rows at their new positions. The others keep their order. */
+function applyChanges(rows, changes) {
+    const gone = new Set([...changes.remove, ...changes.set.map((row) => String(row.key))]);
+    const next = rows.filter((row) => !gone.has(String(row.key)));
+    changes.set.forEach((row, index) => next.splice(changes.at[index], 0, row));
+    return next;
+}
+/**
+ * Records that the signed-in user has seen a row, such as a chat, up to now. The time appears in
+ * the row's `readBy` field for every participant. Needs a table with the participants rule.
+ */
+export async function markRead(reference) {
+    const { collection, key } = splitReference(reference);
+    if (!key)
+        throw new BacletError("markRead() requires a keyed reference.", 400);
+    await reference.database.client.dataRequest(`${basePath(reference.database)}/rows/${encodeURIComponent(key)}/read`, { method: "POST", body: { path: collection } });
+}
+/** The server forgets that someone is typing after 6 seconds, so it is repeated before that. */
+const TYPING_REPEAT_MS = 3000;
+/** Without another keystroke, typing ends. */
+const TYPING_IDLE_MS = 4000;
+/**
+ * Shows who else is online and typing in a row, such as a chat. People count as online while
+ * their app has any `onValue` or `onPresence` open.
+ */
+export function onPresence(reference, callback, onError) {
+    const { client } = reference.database;
+    const { key } = splitReference(reference);
+    if (!key)
+        throw new BacletError("onPresence() requires a keyed reference.", 400);
+    const base = `/v1/projects/${client.projectID}/presence`;
+    const unsubscribe = subscribeSnapshot({
+        apiUrl: client.apiUrl,
+        projectID: client.projectID,
+        publishableKey: client.publishableKey,
+        path: reference.path,
+        endpoint: "presence/events",
+        event: "presence",
+        getToken: async () => (await client.getSession())?.tokens.access_token ?? null,
+        fetchSnapshot: async () => {
+            const query = new URLSearchParams({ path: reference.path });
+            return (await client.dataRequest(`${base}?${query.toString()}`)).people;
+        },
+        onSnapshot: callback,
+        onError,
+        pollOnly: Boolean(client.secretKey),
+    });
+    let sentAt = 0;
+    let idle = null;
+    const send = (typing) => {
+        sentAt = typing ? Date.now() : 0;
+        // Typing is only a hint. Failing to send it must never disturb the app.
+        void client.dataRequest(base, { method: "POST", body: { path: reference.path, typing } }).catch(() => { });
+    };
+    const setTyping = (typing) => {
+        if (idle)
+            clearTimeout(idle);
+        idle = null;
+        if (!typing) {
+            if (sentAt)
+                send(false);
+            return;
+        }
+        idle = setTimeout(() => setTyping(false), TYPING_IDLE_MS);
+        if (Date.now() - sentAt >= TYPING_REPEAT_MS)
+            send(true);
+    };
+    return {
+        setTyping,
+        stop: () => {
+            setTyping(false);
+            unsubscribe();
+        },
+    };
+}
 export function onValue(reference, callback, onError) {
     const database = reference.database;
     const params = isQuery(reference) ? queryParams(reference) : {};
@@ -315,6 +433,8 @@ export function onValue(reference, callback, onError) {
     if (cached !== undefined)
         callback(makeSnapshot(cached, rowKey || null, true));
     const fetchSnapshot = async () => (await get(normalized)).val();
+    // The rows as last streamed. A message with only the changed rows builds on them.
+    let streamed = [];
     const unsubscribe = subscribeSnapshot({
         apiUrl: database.client.apiUrl,
         projectID: database.client.projectID,
@@ -323,12 +443,17 @@ export function onValue(reference, callback, onError) {
         params,
         parse: (message) => {
             const records = message;
+            streamed = records;
             if (rowKey)
                 return records[0] ?? null;
             // The stream carries one page. A bigger table is read in full instead.
             if (!params.limit && records.length >= PAGE_SIZE)
                 return fetchSnapshot();
             return snapshotFromRecords(records).val();
+        },
+        parseChanges: (message) => {
+            streamed = applyChanges(streamed, message);
+            return rowKey ? (streamed[0] ?? null) : snapshotFromRecords(streamed).val();
         },
         getToken: async () => {
             const session = await database.client.getSession();
@@ -338,11 +463,11 @@ export function onValue(reference, callback, onError) {
         onSnapshot: (value) => {
             if (database.client.dataScope !== scope) {
                 // The user changed, so these rows must not reach the previous user's cache or listeners.
-                callback(makeSnapshot(value));
+                callback(makeSnapshot(value, rowKey || null));
                 return;
             }
             setCachedSnapshot(key, value);
-            emit(key, value, false);
+            emit(key, value, false, rowKey || null);
         },
         onError,
         pollOnly: Boolean(database.client.secretKey),

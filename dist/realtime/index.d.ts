@@ -13,6 +13,12 @@ export interface SubscribeSnapshotOptions<T> {
     pollOnly?: boolean;
     /** Turn a streamed message into a snapshot. By default the message is the snapshot. */
     parse?: (message: unknown) => T | Promise<T>;
+    /** Turn a message that holds only changed rows into a snapshot. Asks the server for such messages. */
+    parseChanges?: (message: unknown) => T | Promise<T>;
+    /** The stream's path under the project, `database/events` by default. */
+    endpoint?: string;
+    /** The name of the stream's messages, `snapshot` by default. */
+    event?: string;
 }
 /**
  * Streams changes, and polls only while the stream is down. The stream ends whenever an access

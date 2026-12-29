@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import test from "node:test";
 import { BacletClient, getAuth, getBaclet, initializeBaclet } from "../dist/index.js";
-import { clearDatabaseCache } from "../dist/cache/index.js";
+import { clearDatabaseCache, listPendingWrites } from "../dist/cache/index.js";
 import { createFunction, FunctionError } from "../dist/functions/server.js";
 import { getFunctions, httpsCallable } from "../dist/functions/index.js";
-import { flushDatabaseWrites, get, getDatabase, onValue, ref, update } from "../dist/database/index.js";
+import {
+  equalTo, flushDatabaseWrites, get, getDatabase, limitToFirst, markRead, onPresence, onValue, orderByChild, push, query, set, ref, update, where,
+} from "../dist/database/index.js";
 
 const publishableKey = "pb_11111111-1111-1111-1111-111111111111_abcdef1234567890";
 const projectID = "11111111-1111-1111-1111-111111111111";
@@ -720,4 +722,120 @@ test("functions: the client calls by name and the server verifies the signature"
   });
   assert.deepEqual(await httpsCallable(getFunctions(client), "greet")({ name: "Ada" }), { data: { ok: true } });
   assert.deepEqual(sent, [`/v1/projects/${projectID}/functions/greet`, `Bearer ${secretKey}`, '{"data":{"name":"Ada"}}']);
+});
+
+function fakeStreams() {
+  const sources = [];
+  globalThis.EventSource = class {
+    constructor(url) { this.url = new URL(url); this.handlers = {}; sources.push(this); }
+    addEventListener(name, handler) { this.handlers[name] = handler; }
+    close() { this.closed = true; }
+    send(name, message) { this.handlers[name]({ data: JSON.stringify(message) }); }
+  };
+  return sources;
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+test("where filters and orderByChild sorts, together", async () => {
+  let sent;
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async (url) => { sent = new URL(String(url)).searchParams; return jsonResponse({ records: [{ key: "20" }, { key: "3" }] }); },
+  });
+  const messages = ref(getDatabase(client), "messages");
+  const snapshot = await get(query(messages, where("chatId", "==", "c1"), where("n", ">", 2), orderByChild("createdAt", "desc"), limitToFirst(50)));
+  assert.equal(sent.get("where"), '[["chatId","==","c1"],["n",">",2]]');
+  assert.equal(sent.get("orderBy"), "createdAt");
+  assert.equal(sent.get("desc"), "true");
+  assert.equal(sent.get("limit"), "50");
+  // Number-like keys must not change the order.
+  assert.deepEqual(snapshot.list().map((row) => row.key), ["20", "3"]);
+  await assert.rejects(() => get(query(messages, where("chatId", "==", undefined))), /undefined/);
+  await get(query(messages, orderByChild("slug"), equalTo("a")));
+  assert.equal(sent.get("where"), null);
+  assert.equal(sent.get("equalTo"), "a");
+});
+
+test("onValue applies only the changed rows", async () => {
+  clearDatabaseCache();
+  const original = globalThis.EventSource;
+  const sources = fakeStreams();
+  try {
+    const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch: async () => jsonResponse({ records: [] }) });
+    let rows;
+    const stop = onValue(query(ref(getDatabase(client), "chat_rows"), orderByChild("n", "desc"), limitToFirst(3)), (snapshot) => {
+      snapshot.list().reverse(); // must not disturb later changes
+      rows = snapshot.list().map((row) => row.key + row.body);
+    });
+    await settle();
+    assert.equal(sources[0].url.searchParams.get("changes"), "1");
+    sources[0].send("snapshot", [{ key: "c", body: 1 }, { key: "b", body: 1 }, { key: "a", body: 1 }]);
+    sources[0].send("changes", { set: [{ key: "d", body: 1 }], at: [0], remove: ["a"] });
+    await settle();
+    assert.deepEqual(rows, ["d1", "c1", "b1"]);
+    // An edited row that moves, a new one, and a removed one at once.
+    sources[0].send("changes", { set: [{ key: "b", body: 2 }, { key: "e", body: 1 }], at: [0, 2], remove: ["c"] });
+    await settle();
+    assert.deepEqual(rows, ["b2", "d1", "e1"]);
+    stop();
+  } finally {
+    globalThis.EventSource = original;
+  }
+});
+
+test("onPresence shows people, sends typing sparingly and stops it by itself", async () => {
+  const original = globalThis.EventSource;
+  const sources = fakeStreams();
+  const typing = [];
+  try {
+    const client = new BacletClient({
+      apiUrl, publishableKey, storage: createStorage(),
+      fetch: async (url, init) => { typing.push([new URL(String(url)).pathname, JSON.parse(init.body)]); return jsonResponse({ key: "x" }); },
+    });
+    const chat = ref(getDatabase(client), "chats/c1");
+    let people;
+    const presence = onPresence(chat, (next) => { people = next; });
+    await settle();
+    assert.equal(sources[0].url.pathname, `/v1/projects/${projectID}/presence/events`);
+    sources[0].send("presence", [{ userId: "u2", online: true, typing: false }]);
+    await settle();
+    assert.deepEqual(people, [{ userId: "u2", online: true, typing: false }]);
+    for (let i = 0; i < 20; i += 1) presence.setTyping(true);
+    presence.setTyping(false);
+    presence.setTyping(false);
+    await settle();
+    assert.deepEqual(typing.map(([, body]) => body.typing), [true, false]);
+    presence.stop();
+    assert.ok(sources[0].closed);
+    await markRead(chat);
+    assert.deepEqual(typing.at(-1), [`/v1/projects/${projectID}/database/rows/c1/read`, { path: "chats" }]);
+    assert.throws(() => onPresence(ref(getDatabase(client), "chats"), () => {}), /keyed/);
+  } finally {
+    globalThis.EventSource = original;
+  }
+});
+
+test("rows written offline are created once the connection returns", async () => {
+  clearDatabaseCache();
+  let online = false;
+  const sent = [];
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async (url, init) => {
+      if (!online) throw new TypeError("offline");
+      const body = JSON.parse(init.body);
+      sent.push([init.method, body.value]);
+      return init.method === "PATCH" ? jsonResponse({ detail: "record not found" }, 404) : jsonResponse({ key: body.key }, 201);
+    },
+  });
+  const messages = ref(getDatabase(client), "offline_messages");
+  await push(messages, { body: "one" });
+  await set(ref(getDatabase(client), "offline_messages/k2"), { body: "two" });
+  await settle();
+  online = true;
+  flushDatabaseWrites(client);
+  await settle();
+  await settle();
+  assert.deepEqual(sent, [["POST", { body: "one" }], ["PATCH", { body: "two" }], ["POST", { body: "two" }]]);
+  assert.equal(listPendingWrites().length, 0);
 });

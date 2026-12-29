@@ -87,7 +87,13 @@ export interface ModelDefinition<
 > {
   name: TName;
   fields: TFields;
+  /** Who can reach the rows from an app. New tables are `private`. */
+  access?: TableAccess;
+  /** With `access: "participants"`: the field that points at the row whose participants decide. */
+  participantsFrom?: Extract<keyof TFields, string>;
 }
+
+export type TableAccess = "private" | "participants" | "members_read" | "public_read" | "open";
 
 export interface BacletSchemaConfig {
   publishableKey: string;

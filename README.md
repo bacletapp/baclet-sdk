@@ -265,9 +265,70 @@ await runTransaction(ref(db, `products/${id}`), (current) => ({
 }));
 ```
 
+Filter by any field with `where("category", "==", "shoes")` and sort by another with `orderByChild("price")`. The operators are `==`, `!=`, `>`, `>=`, `<`, `<=` and `in`. `snapshot.list()` returns the rows in query order.
+
 To sort newest first, use `orderByChild("createdAt", "desc")`. `limitToFirst(20)` returns at most 20 rows. `limitToLast` is the older name for the same limit. `get()` on a missing row returns a snapshot whose `exists()` is `false`, and `set()` changes only the fields you pass when the row exists.
 
 Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It replays pending writes when the browser reconnects. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
+
+---
+
+## Chat and shared rows
+
+Give a table `access: "participants"` when a row belongs to several people. Only the people in its `participants` list can read it, also over live listeners. A second table can follow the first with `participantsFrom`.
+
+```ts
+export const Chat = defineModel({
+  name: "chats",
+  access: "participants",
+  fields: { title: { type: "string" } },
+});
+
+export const Message = defineModel({
+  name: "messages",
+  access: "participants",
+  participantsFrom: "chatId",
+  fields: {
+    chatId: { type: "uuid", reference: { model: "chats", onDelete: "cascade" } },
+    body: { type: "text", required: true },
+  },
+});
+```
+
+Do not declare `participants`, `readBy`, `ownerId` or `createdAt`. Schema push adds them.
+
+```ts
+import {
+  getDatabase, limitToFirst, markRead, onPresence, onValue, orderByChild, push, query, ref, where,
+} from "@baclet/sdk/database";
+
+const db = getDatabase(client);
+
+// Whoever creates a chat is added as a participant.
+const { key: chatId } = await push(ref(db, "chats"), { participants: [otherUserId] });
+
+const newest = query(
+  ref(db, "messages"),
+  where("chatId", "==", chatId),
+  orderByChild("createdAt", "desc"),
+  limitToFirst(50),
+);
+const stop = onValue(newest, (snapshot) => render(snapshot.list().reverse()));
+
+await push(ref(db, "messages"), { chatId, body: "Hello" });
+
+// Read receipts: sets chat.readBy[yourId] to now, for every participant to see.
+await markRead(ref(db, `chats/${chatId}`));
+
+// Who else is online or typing.
+const room = onPresence(ref(db, `chats/${chatId}`), (people) => showStatus(people));
+input.oninput = () => room.setTyping(true);
+room.stop();
+```
+
+- Always filter messages by their chat and set a limit.
+- Only the creator of a chat can change its `participants`. Anyone can take themselves out.
+- People can change and delete only their own messages.
 
 ---
 

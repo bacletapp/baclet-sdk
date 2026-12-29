@@ -7,6 +7,7 @@ const LAST_RETRY_MS = 30_000;
 export function subscribeSnapshot(options) {
     let closed = false;
     let last = "";
+    let queue = Promise.resolve();
     let retryMs = FIRST_RETRY_MS;
     let source = null;
     let pollTimer = null;
@@ -56,21 +57,27 @@ export function subscribeSnapshot(options) {
         query.set("publishableKey", options.publishableKey);
         if (token)
             query.set("token", token);
-        source = new EventSource(`${options.apiUrl}/v1/projects/${options.projectID}/database/events?${query.toString()}`);
-        source.addEventListener("snapshot", (event) => {
+        if (options.parseChanges)
+            query.set("changes", "1");
+        source = new EventSource(`${options.apiUrl}/v1/projects/${options.projectID}/${options.endpoint ?? "database/events"}?${query.toString()}`);
+        const receive = (parse) => (event) => {
             retryMs = FIRST_RETRY_MS;
             stopPolling();
-            void (async () => {
+            // One at a time and in order, because each change builds on the rows before it.
+            queue = queue.then(async () => {
                 try {
                     const message = JSON.parse(event.data);
-                    deliver(options.parse ? await options.parse(message) : message);
+                    deliver(parse ? await parse(message) : message);
                 }
                 catch (error) {
                     if (!closed)
                         options.onError?.(error);
                 }
-            })();
-        });
+            });
+        };
+        source.addEventListener(options.event ?? "snapshot", receive(options.parse));
+        if (options.parseChanges)
+            source.addEventListener("changes", receive(options.parseChanges));
         source.onerror = disconnected;
     };
     const disconnected = () => {
