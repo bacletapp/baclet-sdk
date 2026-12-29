@@ -1,3 +1,4 @@
+import { type EventStream } from "../platform.js";
 export interface SubscribeSnapshotOptions<T> {
     apiUrl: string;
     projectID: string;
@@ -17,6 +18,8 @@ export interface SubscribeSnapshotOptions<T> {
     parseChanges?: (message: unknown) => T | Promise<T>;
     /** The stream's path under the project, `database/events` by default. */
     endpoint?: string;
+    /** Opens the stream where there is no EventSource, such as in React Native. */
+    openStream?: (url: string, headers: Record<string, string>) => EventStream;
     /** The name of the stream's messages, `snapshot` by default. */
     event?: string;
 }

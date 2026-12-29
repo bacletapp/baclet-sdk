@@ -1,3 +1,7 @@
+import { base64URL, decodeQuery, encodeQuery, isReactNative, sha256, type BacletPlatform } from "./platform.js";
+
+export type { BacletPlatform, EventStream } from "./platform.js";
+
 export interface BacletTokens {
   access_token: string;
   refresh_token: string;
@@ -125,6 +129,8 @@ export interface BacletClientOptions extends BacletConfig {
   storage?: StorageLike | null;
   autoRefresh?: boolean;
   fetch?: typeof fetch;
+  /** Set by `@baclet/sdk/react-native`. */
+  platform?: BacletPlatform;
 }
 
 export interface SignUpInput {
@@ -326,21 +332,13 @@ function normalizeAPIURL(apiUrl: string): string {
     throw new BacletError("A BACLET API URL is required.", 400);
   }
   const withProtocol = /^[a-z][a-z\d+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
-  let parsed: URL;
-  try {
-    parsed = new URL(withProtocol);
-  } catch {
+  const match = withProtocol.match(/^(https?):\/\/([^\s/?#]+)([^\s?#]*)(?:[?#].*)?$/i);
+  if (!match || !/^[^:]/.test(match[2])) {
     throw new BacletError("Invalid BACLET API URL.", 400);
   }
-  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-    throw new BacletError("Invalid BACLET API URL.", 400);
-  }
-  let pathname = parsed.pathname.replace(/\/+$/, "");
+  let pathname = match[3].replace(/\/+$/, "");
   if (pathname.endsWith("/v1")) pathname = pathname.slice(0, -3);
-  parsed.pathname = pathname;
-  parsed.search = "";
-  parsed.hash = "";
-  return parsed.toString().replace(/\/+$/, "");
+  return `${match[1].toLowerCase()}://${match[2].toLowerCase()}${pathname}`.replace(/\/+$/, "");
 }
 
 function isBrowser(): boolean {
@@ -364,19 +362,18 @@ const oauthReasons: Record<string, string> = {
   user_disabled: "This account is turned off.",
 };
 
-function base64URL(bytes: Uint8Array): string {
-  let text = "";
-  for (const byte of bytes) text += String.fromCharCode(byte);
-  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** Returns null where the browser offers no cryptography, such as plain http pages. */
-async function createPKCE(): Promise<{ verifier: string; challenge: string } | null> {
+/** Proves that the app that finishes a sign-in is the one that started it. */
+async function createPKCE(platform?: BacletPlatform): Promise<{ verifier: string; challenge: string }> {
   const crypto = globalThis.crypto;
-  if (!crypto?.subtle) return null;
-  const verifier = base64URL(crypto.getRandomValues(new Uint8Array(32)));
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  return { verifier, challenge: base64URL(new Uint8Array(digest)) };
+  const random = platform?.getRandomValues ?? (crypto?.getRandomValues ? (array: Uint8Array) => crypto.getRandomValues(array) : null);
+  if (!random) {
+    throw new BacletError("Secure random numbers are missing. In React Native, initialize with @baclet/sdk/react-native.", 500);
+  }
+  const verifier = base64URL(random(new Uint8Array(32)));
+  const digest = crypto?.subtle
+    ? new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)))
+    : sha256(verifier);
+  return { verifier, challenge: base64URL(digest) };
 }
 
 function parseTokens(value: string | null): BacletTokens | null {
@@ -431,6 +428,7 @@ export class BacletClient {
   readonly storageBucket?: string;
   readonly secretKey?: string;
   readonly projectID: string;
+  readonly platform?: BacletPlatform;
 
   private readonly tokenStorage: StorageLike;
   private readonly fetchImpl: typeof fetch;
@@ -450,14 +448,15 @@ export class BacletClient {
       throw new BacletError("A BACLET publishable key is required.", 400);
     }
     validateSecretKey(options.secretKey);
-    if (options.secretKey && isBrowser()) {
-      throw new BacletError("Never use a BACLET secret key in a browser. Use the publishable key instead.", 400);
+    if (options.secretKey && (isBrowser() || isReactNative())) {
+      throw new BacletError("Never use a BACLET secret key in a browser or an app. Use the publishable key instead.", 400);
     }
     this.apiUrl = normalizeAPIURL(options.apiUrl);
     this.publishableKey = options.publishableKey;
     this.storageBucket = options.storageBucket?.trim() || undefined;
     this.secretKey = options.secretKey;
     this.projectID = projectIDFromPublishableKey(options.publishableKey);
+    this.platform = options.platform;
     this.tokenStorage = resolveStorage(options.storage);
     this.fetchImpl = (options.fetch ?? globalThis.fetch).bind(globalThis);
     if (typeof this.fetchImpl !== "function") {
@@ -520,9 +519,9 @@ export class BacletClient {
       return resolved;
     };
     const objectQuery = (input: StorageObjectInput & { expiresIn?: number }) => {
-      const query = new URLSearchParams({ bucket: bucketFor(input.bucket), key: input.key });
-      if (input.expiresIn) query.set("expires_in", String(input.expiresIn));
-      return `?${query.toString()}`;
+      const query: Record<string, string> = { bucket: bucketFor(input.bucket), key: input.key };
+      if (input.expiresIn) query.expires_in = String(input.expiresIn);
+      return `?${encodeQuery(query)}`;
     };
     const cacheKey = (...parts: string[]) => parts.join(STORAGE_CACHE_SEPARATOR);
     const readCache = <T,>(key: string): T | undefined => {
@@ -539,15 +538,15 @@ export class BacletClient {
     };
     const listPage = async (input: StorageListInput): Promise<StorageListPage> => {
       const bucket = bucketFor(input.bucket);
-      const query = new URLSearchParams({ bucket });
-      if (input.prefix) query.set("prefix", input.prefix);
-      if (input.cursor) query.set("cursor", input.cursor);
-      if (input.limit) query.set("limit", String(input.limit));
+      const query: Record<string, string> = { bucket };
+      if (input.prefix) query.prefix = input.prefix;
+      if (input.cursor) query.cursor = input.cursor;
+      if (input.limit) query.limit = String(input.limit);
       const key = cacheKey("list", bucket, input.prefix ?? "", input.cursor ?? "", input.limit ? String(input.limit) : "");
       const cached = readCache<StorageListPage>(key);
       if (cached) return cached;
       const result = await this.storageRequest<{ objects: StorageObject[]; next_cursor?: string }>(
-        path(`/objects/list?${query.toString()}`),
+        path(`/objects/list?${encodeQuery(query)}`),
       );
       const page: StorageListPage = {
         objects: result.objects,
@@ -683,25 +682,40 @@ export class BacletClient {
 
   /** The address where the user signs in with a provider. */
   async getAuthorizationURL(provider: OAuthProvider, options: OAuthSignInOptions = {}): Promise<string> {
-    const query = new URLSearchParams();
-    if (options.redirectTo) query.set("redirect_to", options.redirectTo);
-    const pkce = await createPKCE();
-    if (pkce) {
-      this.tokenStorage.setItem(this.verifierKey, pkce.verifier);
-      query.set("code_challenge", pkce.challenge);
-    } else {
-      this.tokenStorage.removeItem(this.verifierKey);
-    }
-    const suffix = query.size ? `?${query.toString()}` : "";
+    await this.platform?.ready;
+    const pkce = await createPKCE(this.platform);
+    this.tokenStorage.setItem(this.verifierKey, pkce.verifier);
+    const query: Record<string, string> = { code_challenge: pkce.challenge };
+    if (options.redirectTo) query.redirect_to = options.redirectTo;
     const result = await this.request<GoogleURLResponse>(
-      this.authPath(`/providers/${encodeURIComponent(provider)}/url${suffix}`),
+      this.authPath(`/providers/${encodeURIComponent(provider)}/url?${encodeQuery(query)}`),
     );
     return result.url;
   }
 
+  /**
+   * Signs in with a provider. A browser leaves the page, and `handleOAuthRedirect()` finishes on the
+   * page it returns to. In React Native the person is signed in once this resolves.
+   */
   async signInWithProvider(provider: OAuthProvider, options: OAuthSignInOptions = {}): Promise<string> {
+    if (options.redirect === false || (!isBrowser() && !isReactNative() && !this.platform?.openSignIn)) {
+      return this.getAuthorizationURL(provider, options);
+    }
+    if (isBrowser()) {
+      const url = await this.getAuthorizationURL(provider, options);
+      window.location.assign(url);
+      return url;
+    }
+    if (!this.platform?.openSignIn) {
+      throw new BacletError("Pass browser from expo-web-browser to initializeBaclet() from @baclet/sdk/react-native.", 500);
+    }
+    if (!options.redirectTo) {
+      throw new BacletError("Pass redirectTo with your app's address, such as com.mycompany.shop://callback.", 400);
+    }
     const url = await this.getAuthorizationURL(provider, options);
-    if (options.redirect !== false && isBrowser()) window.location.assign(url);
+    const returned = await this.platform.openSignIn(url, options.redirectTo);
+    if (!returned) throw new BacletError(oauthReasons.access_denied, 400, { reason: "access_denied", provider });
+    if (!(await this.handleOAuthRedirect(returned))) throw new BacletError("Sign-in did not finish.", 400, { reason: "sign_in_failed", provider });
     return url;
   }
 
@@ -716,16 +730,17 @@ export class BacletClient {
   /** Finishes a provider sign-in. In a browser it reads the current address by default. */
   async handleOAuthRedirect(url?: string): Promise<BacletSession | null> {
     if (url === undefined && !isBrowser()) return null;
+    await this.platform?.ready;
     const hash = url === undefined ? window.location.hash : url.slice(url.indexOf("#"));
-    const params = new URLSearchParams(hash.replace(/^#/, ""));
-    const status = params.get("auth");
+    const params = decodeQuery(hash.replace(/^#/, ""));
+    const status = params.auth;
     if (status !== "success" && status !== "error") return null;
     if (url === undefined) this.clearLocationFragment();
     if (status === "error") {
-      const reason = params.get("reason") ?? "sign_in_failed";
-      throw new BacletError(oauthReasons[reason] ?? "Sign-in did not finish.", 400, { reason, provider: params.get("provider") });
+      const reason = params.reason ?? "sign_in_failed";
+      throw new BacletError(oauthReasons[reason] ?? "Sign-in did not finish.", 400, { reason, provider: params.provider ?? null });
     }
-    const code = params.get("code");
+    const { code } = params;
     if (code) {
       const verifier = this.tokenStorage.getItem(this.verifierKey);
       this.tokenStorage.removeItem(this.verifierKey);
@@ -802,6 +817,7 @@ export class BacletClient {
   }
 
   async getSession(): Promise<BacletSession | null> {
+    if (this.platform?.ready) await this.platform.ready;
     const tokens = this.readTokens();
     if (!tokens) return null;
     const cachedUser = parseUser(this.tokenStorage.getItem(this.userKey));
@@ -833,6 +849,7 @@ export class BacletClient {
 
   /** Renews the session once, however many callers, tabs or requests ask at the same time. */
   async refreshSession(refreshToken?: string): Promise<BacletSession> {
+    if (this.platform?.ready) await this.platform.ready;
     const tokens = this.readTokens();
     const token = refreshToken ?? tokens?.refresh_token;
     if (!token) {
@@ -883,6 +900,7 @@ export class BacletClient {
   }
 
   async signOut(): Promise<void> {
+    if (this.platform?.ready) await this.platform.ready;
     const tokens = this.readTokens();
     if (!tokens) {
       this.clearSession();
@@ -926,6 +944,7 @@ export class BacletClient {
   }
 
   private async storageRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    if (this.platform?.ready) await this.platform.ready;
     const tokens = this.readTokens();
     const accessToken = options.accessToken ?? tokens?.access_token;
     try {
@@ -1047,11 +1066,11 @@ export class BacletClient {
     for (const listener of this.listeners) listener(session);
   }
 
-  private tokensFromParams(params: URLSearchParams): BacletTokens | null {
-    const accessToken = params.get("access_token");
-    const refreshToken = params.get("refresh_token");
-    const expiresIn = Number(params.get("expires_in"));
-    const tokenType = params.get("token_type");
+  private tokensFromParams(params: Record<string, string>): BacletTokens | null {
+    const accessToken = params.access_token;
+    const refreshToken = params.refresh_token;
+    const expiresIn = Number(params.expires_in);
+    const tokenType = params.token_type;
     if (!accessToken || !refreshToken || !Number.isFinite(expiresIn) || !tokenType) {
       return null;
     }

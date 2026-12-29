@@ -1,0 +1,84 @@
+export function isReactNative() {
+    return typeof navigator !== "undefined" && navigator.product === "ReactNative";
+}
+// React Native's own URL classes are incomplete, so the SDK reads and writes queries itself.
+export function encodeQuery(params) {
+    return Object.entries(params)
+        .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+        .join("&");
+}
+export function decodeQuery(query) {
+    const params = {};
+    for (const pair of query.split("&")) {
+        if (!pair)
+            continue;
+        const [key, ...value] = pair.split("=").map((part) => {
+            const text = part.replace(/\+/g, " ");
+            try {
+                return decodeURIComponent(text);
+            }
+            catch {
+                return text;
+            }
+        });
+        params[key] ??= value.join("=");
+    }
+    return params;
+}
+export function base64URL(bytes) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+        const group = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+        const count = Math.min(bytes.length - i, 3) + 1;
+        for (let j = 0; j < count; j += 1)
+            text += alphabet[(group >> (18 - 6 * j)) & 63];
+    }
+    return text;
+}
+const primes = (count) => {
+    const found = [];
+    for (let n = 2; found.length < count; n += 1)
+        if (found.every((prime) => n % prime))
+            found.push(n);
+    return found;
+};
+const fraction = (value) => ((value - Math.floor(value)) * 2 ** 32) | 0;
+/** SHA-256 of ASCII text, for platforms without crypto.subtle: React Native and plain http pages. */
+export function sha256(text) {
+    const constants = primes(64);
+    const k = constants.map((prime) => fraction(Math.cbrt(prime)));
+    const hash = constants.slice(0, 8).map((prime) => fraction(Math.sqrt(prime)));
+    const size = ((text.length + 72) >> 6) << 6;
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < text.length; i += 1)
+        bytes[i] = text.charCodeAt(i);
+    bytes[text.length] = 0x80;
+    const view = new DataView(bytes.buffer);
+    view.setUint32(size - 4, text.length * 8);
+    const rotate = (value, by) => (value >>> by) | (value << (32 - by));
+    const w = new Int32Array(64);
+    for (let block = 0; block < size; block += 64) {
+        for (let i = 0; i < 64; i += 1) {
+            if (i < 16) {
+                w[i] = view.getInt32(block + i * 4);
+                continue;
+            }
+            const a = w[i - 15];
+            const b = w[i - 2];
+            w[i] = (w[i - 16] + (rotate(a, 7) ^ rotate(a, 18) ^ (a >>> 3)) + w[i - 7] + (rotate(b, 17) ^ rotate(b, 19) ^ (b >>> 10))) | 0;
+        }
+        let [a, b, c, d, e, f, g, h] = hash;
+        for (let i = 0; i < 64; i += 1) {
+            const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i]) | 0;
+            const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+            [h, g, f, e, d, c, b, a] = [g, f, e, (d + first) | 0, c, b, a, (first + second) | 0];
+        }
+        [a, b, c, d, e, f, g, h].forEach((value, i) => {
+            hash[i] = (hash[i] + value) | 0;
+        });
+    }
+    const out = new DataView(new ArrayBuffer(32));
+    hash.forEach((value, i) => out.setInt32(i * 4, value));
+    return new Uint8Array(out.buffer);
+}

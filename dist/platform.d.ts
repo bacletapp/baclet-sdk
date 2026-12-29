@@ -1,0 +1,25 @@
+/** What the SDK needs from a platform that is not a browser, such as React Native. */
+export interface BacletPlatform {
+    /** Resolves once saved values can be read from storage. */
+    ready?: Promise<void>;
+    /** Fills the array with secure random bytes. */
+    getRandomValues?: (array: Uint8Array) => Uint8Array;
+    /** Opens a stream of server events. Its headers carry the keys, which keeps them out of URLs. */
+    openStream?: (url: string, headers: Record<string, string>) => EventStream;
+    /** Shows the provider's page and returns the address it ends at, or null if the person closed it. */
+    openSignIn?: (url: string, redirectTo: string) => Promise<string | null>;
+}
+/** The part of EventSource that the SDK uses. */
+export interface EventStream {
+    addEventListener(name: string, handler: (event: {
+        data: string;
+    }) => void): void;
+    onerror: (() => void) | null;
+    close(): void;
+}
+export declare function isReactNative(): boolean;
+export declare function encodeQuery(params: Record<string, string>): string;
+export declare function decodeQuery(query: string): Record<string, string>;
+export declare function base64URL(bytes: Uint8Array): string;
+/** SHA-256 of ASCII text, for platforms without crypto.subtle: React Native and plain http pages. */
+export declare function sha256(text: string): Uint8Array;

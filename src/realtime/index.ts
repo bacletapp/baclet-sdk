@@ -1,3 +1,5 @@
+import { encodeQuery, type EventStream } from "../platform.js";
+
 export interface SubscribeSnapshotOptions<T> {
   apiUrl: string;
   projectID: string;
@@ -17,6 +19,8 @@ export interface SubscribeSnapshotOptions<T> {
   parseChanges?: (message: unknown) => T | Promise<T>;
   /** The stream's path under the project, `database/events` by default. */
   endpoint?: string;
+  /** Opens the stream where there is no EventSource, such as in React Native. */
+  openStream?: (url: string, headers: Record<string, string>) => EventStream;
   /** The name of the stream's messages, `snapshot` by default. */
   event?: string;
 }
@@ -33,7 +37,7 @@ export function subscribeSnapshot<T>(options: SubscribeSnapshotOptions<T>): () =
   let last = "";
   let queue: Promise<void> = Promise.resolve();
   let retryMs = FIRST_RETRY_MS;
-  let source: EventSource | null = null;
+  let source: EventStream | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -73,21 +77,26 @@ export function subscribeSnapshot<T>(options: SubscribeSnapshotOptions<T>): () =
       return;
     }
     if (closed) return;
-    const query = new URLSearchParams(options.params ?? {});
-    query.set("path", options.path);
-    query.set("publishableKey", options.publishableKey);
-    if (token) query.set("token", token);
-    if (options.parseChanges) query.set("changes", "1");
-    source = new EventSource(
-      `${options.apiUrl}/v1/projects/${options.projectID}/${options.endpoint ?? "database/events"}?${query.toString()}`,
-    );
-    const receive = (parse?: (message: unknown) => T | Promise<T>) => (event: Event) => {
+    const query: Record<string, string> = { ...options.params, path: options.path };
+    if (options.parseChanges) query.changes = "1";
+    const address = `${options.apiUrl}/v1/projects/${options.projectID}/${options.endpoint ?? "database/events"}`;
+    if (options.openStream) {
+      const headers: Record<string, string> = { "X-Baclet-Publishable-Key": options.publishableKey };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      source = options.openStream(`${address}?${encodeQuery(query)}`, headers);
+    } else {
+      // A browser's EventSource cannot send headers.
+      query.publishableKey = options.publishableKey;
+      if (token) query.token = token;
+      source = new EventSource(`${address}?${encodeQuery(query)}`) as unknown as EventStream;
+    }
+    const receive = (parse?: (message: unknown) => T | Promise<T>) => (event: { data: string }) => {
       retryMs = FIRST_RETRY_MS;
       stopPolling();
       // One at a time and in order, because each change builds on the rows before it.
       queue = queue.then(async () => {
         try {
-          const message: unknown = JSON.parse((event as MessageEvent<string>).data);
+          const message: unknown = JSON.parse(event.data);
           deliver(parse ? await parse(message) : (message as T));
         } catch (error) {
           if (!closed) options.onError?.(error);
@@ -112,7 +121,7 @@ export function subscribeSnapshot<T>(options: SubscribeSnapshotOptions<T>): () =
     retryMs = Math.min(retryMs * 2, LAST_RETRY_MS);
   };
 
-  if (options.pollOnly || typeof EventSource === "undefined") startPolling();
+  if (options.pollOnly || (!options.openStream && typeof EventSource === "undefined")) startPolling();
   else void connect();
 
   return () => {

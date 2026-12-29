@@ -1,5 +1,6 @@
 import { BacletError, getBaclet } from "../index.js";
 import type { BacletClient } from "../index.js";
+import { encodeQuery } from "../platform.js";
 import { subscribeSnapshot } from "../realtime/index.js";
 import {
   enableDatabasePersistence as enableCachePersistence,
@@ -212,17 +213,19 @@ function isNetworkError(error: unknown): boolean {
   return !(error instanceof BacletError) || error.status === 0;
 }
 
-function createKey(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+function createKey(client: BacletClient): string {
+  const random = client.platform?.getRandomValues;
+  if (!random && typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
   // randomUUID is missing on plain http pages and in React Native, but keys must still be UUIDs.
   return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (digit) => {
-    const random =
-      typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function"
+    const byte = random
+      ? random(new Uint8Array(1))[0]
+      : typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function"
         ? crypto.getRandomValues(new Uint8Array(1))[0]
         : Math.floor(Math.random() * 256);
-    return (Number(digit) ^ (random & (15 >> (Number(digit) / 4)))).toString(16);
+    return (Number(digit) ^ (byte & (15 >> (Number(digit) / 4)))).toString(16);
   });
 }
 
@@ -299,6 +302,11 @@ export function flushDatabaseWrites(client: BacletClient = getBaclet()): void {
   void flushPendingWrites(client.dataScope);
 }
 
+/** The server just answered, so writes queued while offline can go out. Not every platform reports being online. */
+function flushIfPending(client: BacletClient): void {
+  if (listPendingWrites(client.dataScope).length) flushDatabaseWrites(client);
+}
+
 async function withOfflineWrite<T>(
   database: Database,
   reference: DatabaseReference,
@@ -310,12 +318,14 @@ async function withOfflineWrite<T>(
 ): Promise<T | WriteResult> {
   const scope = database.client.dataScope;
   try {
-    return await send();
+    const result = await send();
+    flushIfPending(database.client);
+    return result;
   } catch (error) {
     // A server must know that a write failed, so only user clients queue it.
     if (!isNetworkError(error) || database.client.secretKey || database.client.dataScope !== scope) throw error;
     const pending: PendingDatabaseWrite = {
-      id: createKey(),
+      id: createKey(database.client),
       clientKey: scope,
       method,
       path,
@@ -332,7 +342,7 @@ async function withOfflineWrite<T>(
 export async function get(reference: DatabaseReference | Query): Promise<DataSnapshot> {
   const { collection, key } = splitReference(reference);
   const params = isQuery(reference) ? queryParams(reference) : {};
-  const queryString = new URLSearchParams({ path: collection, ...params }).toString();
+  const queryString = encodeQuery({ path: collection, ...params });
 
   if (key) {
     try {
@@ -349,13 +359,13 @@ export async function get(reference: DatabaseReference | Query): Promise<DataSna
   // Without a limit the caller wants every row, so read them page by page.
   const records: RecordValue[] = [];
   for (;;) {
-    const page = new URLSearchParams(queryString);
+    const page: Record<string, string> = { path: collection, ...params };
     if (!params.limit) {
-      page.set("limit", String(PAGE_SIZE));
-      page.set("offset", String(records.length));
+      page.limit = String(PAGE_SIZE);
+      page.offset = String(records.length);
     }
     const result = await reference.database.client.dataRequest<{ records: RecordValue[] }>(
-      `${basePath(reference.database)}/rows?${page.toString()}`,
+      `${basePath(reference.database)}/rows?${encodeQuery(page)}`,
     );
     records.push(...result.records);
     if (params.limit || result.records.length < PAGE_SIZE) return snapshotFromRecords(records);
@@ -401,7 +411,7 @@ export async function push(
   value: unknown,
 ): Promise<WriteResult> {
   const { collection } = splitReference(reference);
-  const key = createKey();
+  const key = createKey(reference.database.client);
   const body = { path: collection, key, value };
   const path = `${basePath(reference.database)}/rows`;
   // The key is chosen here, so sending the same row twice cannot add it twice.
@@ -560,12 +570,12 @@ export function onPresence(
     projectID: client.projectID,
     publishableKey: client.publishableKey,
     path: reference.path,
+    openStream: client.platform?.openStream,
     endpoint: "presence/events",
     event: "presence",
     getToken: async () => (await client.getSession())?.tokens.access_token ?? null,
     fetchSnapshot: async () => {
-      const query = new URLSearchParams({ path: reference.path });
-      return (await client.dataRequest<{ people: PresencePerson[] }>(`${base}?${query.toString()}`)).people;
+      return (await client.dataRequest<{ people: PresencePerson[] }>(`${base}?${encodeQuery({ path: reference.path })}`)).people;
     },
     onSnapshot: callback,
     onError,
@@ -630,7 +640,9 @@ export function onValue(
     publishableKey: database.client.publishableKey,
     path: reference.path,
     params,
+    openStream: database.client.platform?.openStream,
     parse: (message) => {
+      flushIfPending(database.client);
       const records = message as RecordValue[];
       streamed = records;
       if (rowKey) return records[0] ?? null;
@@ -666,7 +678,8 @@ export function onValue(
   };
 }
 
-if (typeof window !== "undefined") {
+// React Native has a window, but not one that can listen.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("online", () => {
     for (const client of new Set(clients.values())) flushDatabaseWrites(client);
   });

@@ -1,3 +1,5 @@
+import { type BacletPlatform } from "./platform.js";
+export type { BacletPlatform, EventStream } from "./platform.js";
 export interface BacletTokens {
     access_token: string;
     refresh_token: string;
@@ -88,6 +90,8 @@ export interface BacletClientOptions extends BacletConfig {
     storage?: StorageLike | null;
     autoRefresh?: boolean;
     fetch?: typeof fetch;
+    /** Set by `@baclet/sdk/react-native`. */
+    platform?: BacletPlatform;
 }
 export interface SignUpInput {
     fullName: string;
@@ -227,6 +231,7 @@ export declare class BacletClient {
     readonly storageBucket?: string;
     readonly secretKey?: string;
     readonly projectID: string;
+    readonly platform?: BacletPlatform;
     private readonly tokenStorage;
     private readonly fetchImpl;
     private readonly autoRefresh;
@@ -250,6 +255,10 @@ export declare class BacletClient {
     signInAnonymously(): Promise<BacletSession>;
     /** The address where the user signs in with a provider. */
     getAuthorizationURL(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
+    /**
+     * Signs in with a provider. A browser leaves the page, and `handleOAuthRedirect()` finishes on the
+     * page it returns to. In React Native the person is signed in once this resolves.
+     */
     signInWithProvider(provider: OAuthProvider, options?: OAuthSignInOptions): Promise<string>;
     getGoogleAuthorizationURL(options?: GoogleSignInOptions): Promise<string>;
     signInWithGoogle(options?: GoogleSignInOptions): Promise<string>;

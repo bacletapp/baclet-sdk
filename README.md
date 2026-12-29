@@ -485,6 +485,40 @@ await update(ref(getDatabase(admin), `orders/${orderId}`), { status: "paid" });
 
 ---
 
+## React Native
+
+Import `initializeBaclet` from `@baclet/sdk/react-native`. Everything else comes from the same places as on the web.
+
+```bash
+npm install @baclet/sdk
+npx expo install @react-native-async-storage/async-storage expo-crypto expo-web-browser
+```
+
+```ts
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { getAuth, signInWithProvider } from "@baclet/sdk/auth";
+import { initializeBaclet } from "@baclet/sdk/react-native";
+import * as Crypto from "expo-crypto";
+import * as WebBrowser from "expo-web-browser";
+
+export const baclet = initializeBaclet({
+  apiUrl: process.env.EXPO_PUBLIC_BACLET_API_URL!,
+  publishableKey: process.env.EXPO_PUBLIC_BACLET_PUBLISHABLE_KEY!,
+  storage: AsyncStorage, // keeps people signed in after a restart
+  crypto: Crypto, // secure random numbers
+  browser: WebBrowser, // sign-in pages of Google and others
+});
+
+// The person is signed in when this finishes.
+await signInWithProvider(getAuth(baclet), "google", {
+  redirectTo: "com.mycompany.shop://callback",
+});
+```
+
+Set `scheme` in `app.json` to the part of `redirectTo` before `://`, and add the whole address to Allowed redirect URLs in the dashboard. Use a development build, not Expo Go. Needs Expo SDK 53 or React Native 0.79, or later.
+
+---
+
 ## Errors
 
 Every non-2xx response becomes a `BacletError` with a numeric `status` and the parsed response body in `details`.

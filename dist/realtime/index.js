@@ -1,3 +1,4 @@
+import { encodeQuery } from "../platform.js";
 const FIRST_RETRY_MS = 1000;
 const LAST_RETRY_MS = 30_000;
 /**
@@ -52,14 +53,23 @@ export function subscribeSnapshot(options) {
         }
         if (closed)
             return;
-        const query = new URLSearchParams(options.params ?? {});
-        query.set("path", options.path);
-        query.set("publishableKey", options.publishableKey);
-        if (token)
-            query.set("token", token);
+        const query = { ...options.params, path: options.path };
         if (options.parseChanges)
-            query.set("changes", "1");
-        source = new EventSource(`${options.apiUrl}/v1/projects/${options.projectID}/${options.endpoint ?? "database/events"}?${query.toString()}`);
+            query.changes = "1";
+        const address = `${options.apiUrl}/v1/projects/${options.projectID}/${options.endpoint ?? "database/events"}`;
+        if (options.openStream) {
+            const headers = { "X-Baclet-Publishable-Key": options.publishableKey };
+            if (token)
+                headers.Authorization = `Bearer ${token}`;
+            source = options.openStream(`${address}?${encodeQuery(query)}`, headers);
+        }
+        else {
+            // A browser's EventSource cannot send headers.
+            query.publishableKey = options.publishableKey;
+            if (token)
+                query.token = token;
+            source = new EventSource(`${address}?${encodeQuery(query)}`);
+        }
         const receive = (parse) => (event) => {
             retryMs = FIRST_RETRY_MS;
             stopPolling();
@@ -95,7 +105,7 @@ export function subscribeSnapshot(options) {
         }, retryMs);
         retryMs = Math.min(retryMs * 2, LAST_RETRY_MS);
     };
-    if (options.pollOnly || typeof EventSource === "undefined")
+    if (options.pollOnly || (!options.openStream && typeof EventSource === "undefined"))
         startPolling();
     else
         void connect();

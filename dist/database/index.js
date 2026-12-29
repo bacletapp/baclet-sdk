@@ -1,4 +1,5 @@
 import { BacletError, getBaclet } from "../index.js";
+import { encodeQuery } from "../platform.js";
 import { subscribeSnapshot } from "../realtime/index.js";
 import { enableDatabasePersistence as enableCachePersistence, enqueuePendingWrite, getCachedSnapshot, listPendingWrites, removePendingWrite, setCachedSnapshot, } from "../cache/index.js";
 /** The most rows the API returns in one request. */
@@ -129,16 +130,19 @@ function isBacletStatus(error, status) {
 function isNetworkError(error) {
     return !(error instanceof BacletError) || error.status === 0;
 }
-function createKey() {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+function createKey(client) {
+    const random = client.platform?.getRandomValues;
+    if (!random && typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
         return crypto.randomUUID();
     }
     // randomUUID is missing on plain http pages and in React Native, but keys must still be UUIDs.
     return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (digit) => {
-        const random = typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function"
-            ? crypto.getRandomValues(new Uint8Array(1))[0]
-            : Math.floor(Math.random() * 256);
-        return (Number(digit) ^ (random & (15 >> (Number(digit) / 4)))).toString(16);
+        const byte = random
+            ? random(new Uint8Array(1))[0]
+            : typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function"
+                ? crypto.getRandomValues(new Uint8Array(1))[0]
+                : Math.floor(Math.random() * 256);
+        return (Number(digit) ^ (byte & (15 >> (Number(digit) / 4)))).toString(16);
     });
 }
 function emit(key, value, fromCache, rowKey = null) {
@@ -211,17 +215,24 @@ export function flushDatabaseWrites(client = getBaclet()) {
     clients.set(client.dataScope, client);
     void flushPendingWrites(client.dataScope);
 }
+/** The server just answered, so writes queued while offline can go out. Not every platform reports being online. */
+function flushIfPending(client) {
+    if (listPendingWrites(client.dataScope).length)
+        flushDatabaseWrites(client);
+}
 async function withOfflineWrite(database, reference, method, path, body, key, send) {
     const scope = database.client.dataScope;
     try {
-        return await send();
+        const result = await send();
+        flushIfPending(database.client);
+        return result;
     }
     catch (error) {
         // A server must know that a write failed, so only user clients queue it.
         if (!isNetworkError(error) || database.client.secretKey || database.client.dataScope !== scope)
             throw error;
         const pending = {
-            id: createKey(),
+            id: createKey(database.client),
             clientKey: scope,
             method,
             path,
@@ -237,7 +248,7 @@ async function withOfflineWrite(database, reference, method, path, body, key, se
 export async function get(reference) {
     const { collection, key } = splitReference(reference);
     const params = isQuery(reference) ? queryParams(reference) : {};
-    const queryString = new URLSearchParams({ path: collection, ...params }).toString();
+    const queryString = encodeQuery({ path: collection, ...params });
     if (key) {
         try {
             const result = await reference.database.client.dataRequest(`${basePath(reference.database)}/rows/${encodeURIComponent(key)}?${queryString}`);
@@ -252,12 +263,12 @@ export async function get(reference) {
     // Without a limit the caller wants every row, so read them page by page.
     const records = [];
     for (;;) {
-        const page = new URLSearchParams(queryString);
+        const page = { path: collection, ...params };
         if (!params.limit) {
-            page.set("limit", String(PAGE_SIZE));
-            page.set("offset", String(records.length));
+            page.limit = String(PAGE_SIZE);
+            page.offset = String(records.length);
         }
-        const result = await reference.database.client.dataRequest(`${basePath(reference.database)}/rows?${page.toString()}`);
+        const result = await reference.database.client.dataRequest(`${basePath(reference.database)}/rows?${encodeQuery(page)}`);
         records.push(...result.records);
         if (params.limit || result.records.length < PAGE_SIZE)
             return snapshotFromRecords(records);
@@ -285,7 +296,7 @@ export async function set(reference, value) {
 }
 export async function push(reference, value) {
     const { collection } = splitReference(reference);
-    const key = createKey();
+    const key = createKey(reference.database.client);
     const body = { path: collection, key, value };
     const path = `${basePath(reference.database)}/rows`;
     // The key is chosen here, so sending the same row twice cannot add it twice.
@@ -378,12 +389,12 @@ export function onPresence(reference, callback, onError) {
         projectID: client.projectID,
         publishableKey: client.publishableKey,
         path: reference.path,
+        openStream: client.platform?.openStream,
         endpoint: "presence/events",
         event: "presence",
         getToken: async () => (await client.getSession())?.tokens.access_token ?? null,
         fetchSnapshot: async () => {
-            const query = new URLSearchParams({ path: reference.path });
-            return (await client.dataRequest(`${base}?${query.toString()}`)).people;
+            return (await client.dataRequest(`${base}?${encodeQuery({ path: reference.path })}`)).people;
         },
         onSnapshot: callback,
         onError,
@@ -441,7 +452,9 @@ export function onValue(reference, callback, onError) {
         publishableKey: database.client.publishableKey,
         path: reference.path,
         params,
+        openStream: database.client.platform?.openStream,
         parse: (message) => {
+            flushIfPending(database.client);
             const records = message;
             streamed = records;
             if (rowKey)
@@ -477,7 +490,8 @@ export function onValue(reference, callback, onError) {
         unsubscribe();
     };
 }
-if (typeof window !== "undefined") {
+// React Native has a window, but not one that can listen.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("online", () => {
         for (const client of new Set(clients.values()))
             flushDatabaseWrites(client);

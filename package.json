@@ -16,35 +16,48 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./auth": {
       "types": "./dist/auth/index.d.ts",
-      "import": "./dist/auth/index.js"
+      "import": "./dist/auth/index.js",
+      "default": "./dist/auth/index.js"
     },
     "./database": {
       "types": "./dist/database/index.d.ts",
-      "import": "./dist/database/index.js"
+      "import": "./dist/database/index.js",
+      "default": "./dist/database/index.js"
     },
     "./storage": {
       "types": "./dist/storage/index.d.ts",
-      "import": "./dist/storage/index.js"
+      "import": "./dist/storage/index.js",
+      "default": "./dist/storage/index.js"
     },
     "./realtime": {
       "types": "./dist/realtime/index.d.ts",
-      "import": "./dist/realtime/index.js"
+      "import": "./dist/realtime/index.js",
+      "default": "./dist/realtime/index.js"
     },
     "./cache": {
       "types": "./dist/cache/index.d.ts",
-      "import": "./dist/cache/index.js"
+      "import": "./dist/cache/index.js",
+      "default": "./dist/cache/index.js"
     },
     "./functions": {
       "types": "./dist/functions/index.d.ts",
-      "import": "./dist/functions/index.js"
+      "import": "./dist/functions/index.js",
+      "default": "./dist/functions/index.js"
     },
     "./functions/server": {
       "types": "./dist/functions/server.d.ts",
-      "import": "./dist/functions/server.js"
+      "import": "./dist/functions/server.js",
+      "default": "./dist/functions/server.js"
+    },
+    "./react-native": {
+      "types": "./dist/react-native/index.d.ts",
+      "import": "./dist/react-native/index.js",
+      "default": "./dist/react-native/index.js"
     }
   },
   "files": [
