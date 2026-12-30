@@ -269,7 +269,7 @@ Filter by any field with `where("category", "==", "shoes")` and sort by another 
 
 To sort newest first, use `orderByChild("createdAt", "desc")`. `limitToFirst(20)` returns at most 20 rows. `limitToLast` is the older name for the same limit. `get()` on a missing row returns a snapshot whose `exists()` is `false`, and `set()` changes only the fields you pass when the row exists.
 
-Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It replays pending writes when the browser reconnects. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
+Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It sends waiting writes in order when the connection returns, and lists show them at once with `snapshot.hasPendingWrites` set to `true`. Use `onWriteRejected(db, (write) => ...)` to hear when the server refuses one; it is kept until you call `write.retry()` or `write.discard()`. `countPendingWrites(db)` says how many still wait. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
 
 ---
 

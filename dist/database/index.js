@@ -1,12 +1,21 @@
 import { BacletError, getBaclet } from "../index.js";
 import { encodeQuery } from "../platform.js";
 import { subscribeSnapshot } from "../realtime/index.js";
-import { enableDatabasePersistence as enableCachePersistence, enqueuePendingWrite, getCachedSnapshot, listPendingWrites, removePendingWrite, setCachedSnapshot, } from "../cache/index.js";
+import { enableDatabasePersistence as enableCachePersistence, enqueuePendingWrite, getCachedSnapshot, listPendingWrites, listRejectedWrites, removePendingWrite, replacePendingWrite, setCachedSnapshot, } from "../cache/index.js";
+import { changeRow, changeRows, targetOf } from "./overlay.js";
 /** The most rows the API returns in one request. */
 const PAGE_SIZE = 1000;
 const clients = new Map();
 const listeners = new Map();
-const flushing = new Set();
+const flushing = new Map();
+/** Users whose writes were asked for again while they were being sent. */
+const askedAgain = new Set();
+const FIRST_RESEND_MS = 5_000;
+const LAST_RESEND_MS = 60_000;
+const resends = new Map();
+/** What each group of listeners looks at, so waiting writes can be shown in it. */
+const watched = new Map();
+const rejectionListeners = new Set();
 export function getDatabase(client = getBaclet()) {
     if (typeof window !== "undefined")
         clients.set(client.dataScope, client);
@@ -50,7 +59,11 @@ export function serverTimestamp() {
     return { ".sv": "timestamp" };
 }
 export function enableDatabasePersistence(storage) {
-    return enableCachePersistence(storage);
+    const forget = enableCachePersistence(storage);
+    // Changes from before the app was closed go out without waiting for something else to happen.
+    for (const client of new Set(clients.values()))
+        flushIfPending(client);
+    return forget;
 }
 function isQuery(reference) {
     return Array.isArray(reference.constraints);
@@ -105,13 +118,14 @@ function rowsOf(value, key) {
     // A copy, because apps often reverse or sort the list in place.
     return [...(rowOrder.get(value) ?? Object.values(value))];
 }
-function makeSnapshot(value, key = null, fromCache = false) {
+function makeSnapshot(value, key = null, fromCache = false, hasPendingWrites = false) {
     return {
         key: () => key,
         val: () => value,
         exists: () => value !== null && value !== undefined,
         list: () => rowsOf(value, key),
         fromCache,
+        hasPendingWrites,
     };
 }
 function snapshotFromRecords(records, fromCache = false) {
@@ -145,69 +159,225 @@ function createKey(client) {
         return (Number(digit) ^ (byte & (15 >> (Number(digit) / 4)))).toString(16);
     });
 }
-function emit(key, value, fromCache, rowKey = null) {
+const userOf = (scope) => scope.split("#")[1] ?? null;
+function writesFor(scope, table, rowKey) {
+    return listPendingWrites(scope).filter((write) => {
+        const target = targetOf(write);
+        return target.table === table && (!rowKey || target.key === rowKey);
+    });
+}
+/** Puts writes into rows that came from the server. */
+function withWrites(value, key, writes) {
+    const view = watched.get(key);
+    if (!view || !writes.length)
+        return value;
+    if (view.rowKey)
+        return changeRow(value ?? null, writes, userOf(view.scope));
+    return snapshotFromRecords(changeRows(rowsOf(value, null), writes, view.params, userOf(view.scope))).val();
+}
+function shownSnapshot(value, key, fromCache) {
+    const view = watched.get(key);
+    const writes = view ? writesFor(view.scope, view.table, view.rowKey) : [];
+    return makeSnapshot(withWrites(value, key, writes), view?.rowKey ?? null, fromCache, writes.length > 0);
+}
+function emit(key, value, fromCache) {
     const listenersForKey = listeners.get(key);
-    if (!listenersForKey)
+    if (!listenersForKey?.size)
         return;
-    const snapshot = makeSnapshot(value, rowKey, fromCache);
+    const snapshot = shownSnapshot(value, key, fromCache);
     for (const listener of listenersForKey)
         listener(snapshot);
 }
-function optimisticApply(database, reference, method, value, key) {
-    const { collection } = splitReference(reference);
-    const baseKey = queryKey(database, ref(database, collection));
-    const cached = getCachedSnapshot(baseKey);
-    if (!cached)
-        return;
-    const next = { ...cached };
-    if (method === "DELETE") {
-        delete next[key];
+/** Shows a table again after its waiting writes changed. */
+function showAgain(scope, table) {
+    for (const [key, view] of watched) {
+        if (view.scope !== scope || view.table !== table)
+            continue;
+        const saved = getCachedSnapshot(key);
+        if (saved !== undefined)
+            emit(key, saved, true);
     }
-    else if (method === "POST" || method === "PATCH") {
-        next[key] = {
-            ...next[key],
-            ...(typeof value === "object" && value !== null ? value : {}),
-            key,
-        };
+}
+/** The server has the write now, so it becomes part of the rows until the next ones arrive. */
+function confirm(write) {
+    const { table, key: row } = targetOf(write);
+    for (const [key, view] of watched) {
+        if (view.scope !== write.clientKey || view.table !== table || (view.rowKey && view.rowKey !== row))
+            continue;
+        const saved = getCachedSnapshot(key);
+        if (saved !== undefined)
+            setCachedSnapshot(key, withWrites(saved, key, [write]));
     }
-    setCachedSnapshot(baseKey, next);
-    emit(baseKey, next, true);
+    removePendingWrite(write.id);
 }
 async function sendPendingWrite(client, pending) {
+    const { table, key } = targetOf(pending);
+    const create = async () => {
+        const rows = `/v1/projects/${client.projectID}/database/rows`;
+        try {
+            return (await client.dataRequest(rows, { method: "POST", body: pending.body }))?.key ?? key;
+        }
+        catch (error) {
+            if (!isBacletStatus(error, 409))
+                throw error;
+            // It may have arrived the first time, with only the answer lost on the way.
+            await client.dataRequest(`${rows}/${encodeURIComponent(key)}?${encodeQuery({ path: table })}`).catch((missing) => {
+                throw isBacletStatus(missing, 404) ? error : missing;
+            });
+            return key;
+        }
+    };
+    if (pending.method === "POST")
+        return create();
     try {
         await client.dataRequest(pending.path, { method: pending.method, body: pending.body });
     }
     catch (error) {
-        // set() creates the row when it does not exist. Its body has the key, update()'s does not.
-        const creates = pending.method === "PATCH" && Boolean(pending.body?.key);
-        if (!creates || !isBacletStatus(error, 404))
+        if (!isBacletStatus(error, 404))
             throw error;
-        await client.dataRequest(pending.path.replace(/\/[^/]*$/, ""), { method: "POST", body: pending.body });
+        // The row is gone already, which is what remove() asked for.
+        if (pending.method === "DELETE")
+            return key;
+        // set() creates the row when it does not exist. Its body has the key, update()'s does not.
+        if (!pending.body?.key)
+            throw error;
+        return create();
     }
+    return key;
 }
-async function flushPendingWrites(clientKey) {
-    if (flushing.has(clientKey))
+/** Trouble that passes by itself. Anything else is the server's answer. */
+function isPassing(error) {
+    if (isNetworkError(error))
+        return true;
+    const { status } = error;
+    return status === 401 || status === 408 || status === 429 || status >= 500;
+}
+function resendLater(clientKey) {
+    const resend = resends.get(clientKey) ?? { timer: null, wait: FIRST_RESEND_MS };
+    resends.set(clientKey, resend);
+    if (resend.timer)
         return;
-    flushing.add(clientKey);
-    try {
-        for (const pending of listPendingWrites(clientKey)) {
-            const client = clients.get(clientKey);
-            // Someone else may have signed in since. Their account must not send this write.
-            if (!client || client.dataScope !== clientKey)
-                break;
-            try {
-                await sendPendingWrite(client, pending);
-                removePendingWrite(pending.id);
+    resend.timer = setTimeout(() => {
+        resend.timer = null;
+        resend.wait = Math.min(resend.wait * 2, LAST_RESEND_MS);
+        void flushPendingWrites(clientKey);
+    }, resend.wait);
+    // Waiting must not keep a script from ending.
+    resend.timer.unref?.();
+}
+function reject(client, write, error) {
+    const { table, key } = targetOf(write);
+    const creates = Boolean(write.body?.key);
+    // Later changes to a row that was never created cannot work either.
+    const lost = creates ? writesFor(write.clientKey, table, key).filter((one) => one.createdAt >= write.createdAt) : [write];
+    for (const one of lost) {
+        const refused = { ...one, rejected: { status: error.status, message: error.message } };
+        replacePendingWrite(refused);
+        let heard = false;
+        for (const listener of rejectionListeners) {
+            if (listener.client.dataScope !== write.clientKey)
+                continue;
+            heard = true;
+            listener.callback(describeRejected(client, refused));
+        }
+        if (!heard)
+            console.warn(`Baclet refused a change to ${table}/${key} that was made offline: ${error.message} Use onWriteRejected() to handle this.`);
+    }
+    showAgain(write.clientKey, table);
+}
+function describeRejected(client, write) {
+    const { table, key } = targetOf(write);
+    const body = write.body;
+    return {
+        id: write.id,
+        type: write.method === "POST" ? "push" : write.method === "DELETE" ? "remove" : body?.key ? "set" : "update",
+        path: `${table}/${key}`,
+        ...(write.method === "DELETE" ? {} : { value: body?.value }),
+        error: new BacletError(write.rejected?.message ?? "", write.rejected?.status ?? 0),
+        createdAt: new Date(write.createdAt),
+        retry: (value) => {
+            if (!listRejectedWrites(write.clientKey).some((one) => one.id === write.id))
+                return;
+            const { rejected: _, ...again } = write;
+            replacePendingWrite(value === undefined ? again : { ...again, body: { ...body, value } });
+            showAgain(write.clientKey, table);
+            void flushPendingWrites(write.clientKey);
+        },
+        discard: () => {
+            if (listRejectedWrites(write.clientKey).some((one) => one.id === write.id))
+                removePendingWrite(write.id);
+        },
+    };
+}
+/**
+ * Calls back when the server refuses a change that was made offline, for example because the
+ * person lost access meanwhile. The change is no longer shown, but it is kept until the app calls
+ * `retry()` or `discard()`. Refusals from before this call are delivered too.
+ */
+export function onWriteRejected(database, callback) {
+    const { client } = database;
+    const listener = { client, callback };
+    rejectionListeners.add(listener);
+    const earlier = listRejectedWrites(client.dataScope);
+    void Promise.resolve().then(() => {
+        if (!rejectionListeners.has(listener))
+            return;
+        for (const write of earlier)
+            callback(describeRejected(client, write));
+    });
+    return () => {
+        rejectionListeners.delete(listener);
+    };
+}
+/** How many of the signed-in person's changes still wait for a connection. Ask before signing out. */
+export function countPendingWrites(database) {
+    return listPendingWrites(database.client.dataScope).length;
+}
+function flushPendingWrites(clientKey) {
+    const running = flushing.get(clientKey);
+    if (running) {
+        askedAgain.add(clientKey);
+        return running;
+    }
+    askedAgain.delete(clientKey);
+    const work = sendWaiting(clientKey).finally(() => flushing.delete(clientKey));
+    flushing.set(clientKey, work);
+    return work;
+}
+async function sendWaiting(clientKey) {
+    for (;;) {
+        const pending = listPendingWrites(clientKey)[0];
+        const client = clients.get(clientKey);
+        // Someone else may have signed in since. Their account must not send this write.
+        if (!pending || !client || client.dataScope !== clientKey)
+            return;
+        try {
+            const key = await sendPendingWrite(client, pending);
+            confirm(pending);
+            resends.delete(clientKey);
+            followNewKey(pending, key);
+        }
+        catch (error) {
+            if (client.dataScope !== clientKey)
+                return;
+            if (isPassing(error)) {
+                // The connection may have come back while this attempt was failing.
+                if (askedAgain.delete(clientKey))
+                    continue;
+                return resendLater(clientKey);
             }
-            catch (error) {
-                if (isNetworkError(error))
-                    break;
-                removePendingWrite(pending.id);
-            }
+            reject(client, pending, error);
         }
     }
-    finally {
-        flushing.delete(clientKey);
+}
+/** A table that counts its keys up gives the row another key than the app chose. */
+function followNewKey(created, key) {
+    const { table, key: old } = targetOf(created);
+    if (key === old)
+        return;
+    for (const write of writesFor(created.clientKey, table, old)) {
+        const body = write.body;
+        replacePendingWrite({ ...write, path: write.path.replace(/[^/]*$/, encodeURIComponent(key)), body: { ...body, ...(body.key ? { key } : {}) } });
     }
 }
 /** Sends writes that the client's current user queued while offline. */
@@ -221,28 +391,34 @@ function flushIfPending(client) {
         flushDatabaseWrites(client);
 }
 async function withOfflineWrite(database, reference, method, path, body, key, send) {
-    const scope = database.client.dataScope;
+    const { client } = database;
+    const scope = client.dataScope;
+    const { collection } = splitReference(reference);
+    const wait = () => {
+        clients.set(scope, client);
+        enqueuePendingWrite({ id: createKey(client), clientKey: scope, method, path, body, createdAt: Date.now() });
+        showAgain(scope, collection);
+        return { key };
+    };
+    // Changes to one row go out in the order they were made, or an older one would win.
+    if (!client.secretKey && writesFor(scope, collection, key).length) {
+        clients.set(scope, client);
+        await flushPendingWrites(scope);
+        if (client.dataScope === scope && writesFor(scope, collection, key).length)
+            return wait();
+    }
     try {
         const result = await send();
-        flushIfPending(database.client);
+        flushIfPending(client);
         return result;
     }
     catch (error) {
         // A server must know that a write failed, so only user clients queue it.
-        if (!isNetworkError(error) || database.client.secretKey || database.client.dataScope !== scope)
+        if (!isNetworkError(error) || client.secretKey || client.dataScope !== scope)
             throw error;
-        const pending = {
-            id: createKey(database.client),
-            clientKey: scope,
-            method,
-            path,
-            body,
-            createdAt: Date.now(),
-        };
-        enqueuePendingWrite(pending);
-        optimisticApply(database, reference, method, body.value, key);
-        flushDatabaseWrites(database.client);
-        return { key };
+        const queued = wait();
+        void flushPendingWrites(scope);
+        return queued;
     }
 }
 export async function get(reference) {
@@ -436,13 +612,14 @@ export function onValue(reference, callback, onError) {
     const normalized = isQuery(reference)
         ? reference
         : query(reference);
+    const { collection, key: rowKey } = splitReference(reference);
     if (!listeners.has(key))
         listeners.set(key, new Set());
     listeners.get(key)?.add(callback);
-    const { key: rowKey } = splitReference(reference);
+    watched.set(key, { scope, table: collection, rowKey: rowKey || null, params });
     const cached = getCachedSnapshot(key);
     if (cached !== undefined)
-        callback(makeSnapshot(cached, rowKey || null, true));
+        callback(shownSnapshot(cached, key, true));
     const fetchSnapshot = async () => (await get(normalized)).val();
     // The rows as last streamed. A message with only the changed rows builds on them.
     let streamed = [];
@@ -480,13 +657,18 @@ export function onValue(reference, callback, onError) {
                 return;
             }
             setCachedSnapshot(key, value);
-            emit(key, value, false, rowKey || null);
+            emit(key, value, false);
         },
         onError,
         pollOnly: Boolean(database.client.secretKey),
     });
     return () => {
-        listeners.get(key)?.delete(callback);
+        const others = listeners.get(key);
+        others?.delete(callback);
+        if (others && !others.size) {
+            listeners.delete(key);
+            watched.delete(key);
+        }
         unsubscribe();
     };
 }

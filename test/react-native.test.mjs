@@ -34,7 +34,7 @@ const session = (token) => ({ user, tokens: { access_token: token, refresh_token
 const json = (body, status = 200) => ({ ok: status < 300, status, text: async () => JSON.stringify(body), json: async () => body });
 const settle = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms));
 let random = 7;
-const crypto = { getRandomValues: (array) => array.map((_, i) => { array[i] = (random = (random * 31 + 11) % 256); return array[i]; }) };
+const crypto = { getRandomValues: (array) => array.map((_, i) => { array[i] = (random = (random * 1103515245 + 12345) % 2147483648) >> 16; return array[i]; }) };
 const phone = (saved = {}) => {
   const values = new Map(Object.entries(saved));
   return {

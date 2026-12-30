@@ -1,3 +1,4 @@
+import { BacletError } from "../index.js";
 import type { BacletClient } from "../index.js";
 import { enableDatabasePersistence as enableCachePersistence } from "../cache/index.js";
 export interface Database {
@@ -24,9 +25,27 @@ export interface DataSnapshot {
     /** The rows in query order. */
     list(): Record<string, unknown>[];
     fromCache: boolean;
+    /** True while the rows include changes that the server has not confirmed yet. */
+    hasPendingWrites: boolean;
 }
 export interface WriteResult {
     key: string;
+}
+/** A change made offline that the server refused later. */
+export interface RejectedWrite {
+    id: string;
+    type: "push" | "set" | "update" | "remove";
+    /** The row, such as `orders/8d3f...`. */
+    path: string;
+    /** What the app tried to save. Missing for `remove()`. */
+    value?: unknown;
+    /** Why the server refused it. */
+    error: BacletError;
+    createdAt: Date;
+    /** Sends it again. Pass a value to send that instead. */
+    retry(value?: unknown): void;
+    /** Forgets it. */
+    discard(): void;
 }
 type RecordValue = Record<string, unknown>;
 export declare function getDatabase(client?: BacletClient): Database;
@@ -50,6 +69,14 @@ export declare function limitToLast(limit: number): QueryConstraint;
 export declare function query(reference: DatabaseReference, ...constraints: QueryConstraint[]): Query;
 export declare function serverTimestamp(): Record<string, string>;
 export declare function enableDatabasePersistence(storage?: Parameters<typeof enableCachePersistence>[0]): () => void;
+/**
+ * Calls back when the server refuses a change that was made offline, for example because the
+ * person lost access meanwhile. The change is no longer shown, but it is kept until the app calls
+ * `retry()` or `discard()`. Refusals from before this call are delivered too.
+ */
+export declare function onWriteRejected(database: Database, callback: (write: RejectedWrite) => void): () => void;
+/** How many of the signed-in person's changes still wait for a connection. Ask before signing out. */
+export declare function countPendingWrites(database: Database): number;
 /** Sends writes that the client's current user queued while offline. */
 export declare function flushDatabaseWrites(client?: BacletClient): void;
 export declare function get(reference: DatabaseReference | Query): Promise<DataSnapshot>;

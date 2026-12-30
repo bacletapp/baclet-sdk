@@ -6,7 +6,7 @@ import { clearDatabaseCache, listPendingWrites } from "../dist/cache/index.js";
 import { createFunction, FunctionError } from "../dist/functions/server.js";
 import { getFunctions, httpsCallable } from "../dist/functions/index.js";
 import {
-  equalTo, flushDatabaseWrites, get, getDatabase, limitToFirst, markRead, onPresence, onValue, orderByChild, push, query, set, ref, update, where,
+  countPendingWrites, enableDatabasePersistence, equalTo, flushDatabaseWrites, get, getDatabase, limitToFirst, markRead, onPresence, onValue, onWriteRejected, orderByChild, push, query, remove, serverTimestamp, set, ref, update, where,
 } from "../dist/database/index.js";
 
 const publishableKey = "pb_11111111-1111-1111-1111-111111111111_abcdef1234567890";
@@ -489,7 +489,7 @@ function signInFetch(account, onData) {
     if (String(url).endsWith("/login")) {
       return jsonResponse({ user: account, tokens: { ...tokens, access_token: `token-${account.id}` } });
     }
-    return onData(init);
+    return onData(init, url);
   };
 }
 
@@ -838,4 +838,190 @@ test("rows written offline are created once the connection returns", async () =>
   await settle();
   assert.deepEqual(sent, [["POST", { body: "one" }], ["PATCH", { body: "two" }], ["POST", { body: "two" }]]);
   assert.equal(listPendingWrites().length, 0);
+});
+
+/** A pretend server with one table, that can be offline or refuse things. */
+async function shop(rows, answer = () => null) {
+  clearDatabaseCache();
+  const server = { online: true, calls: [], rows };
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: signInFetch(user, (init, url) => {
+      if (!server.online) throw new TypeError("offline");
+      const special = answer(init, url, server);
+      if (special) return special;
+      if ((init.method ?? "GET") === "GET") return jsonResponse({ records: server.rows });
+      const body = JSON.parse(init.body);
+      server.calls.push([init.method, String(url).split("/rows")[1], body.value]);
+      return jsonResponse({ key: body.key ?? "1" });
+    }),
+  });
+  await client.auth.signIn({ email: "a", password: "b" });
+  return { server, client, db: getDatabase(client) };
+}
+
+/** Follows a query. `last()` is what the app shows now. */
+async function follow(reference) {
+  const seen = [];
+  const stop = onValue(reference, (snapshot) => seen.push(snapshot), () => {});
+  await settle();
+  return { seen, stop, last: () => seen.at(-1), names: () => seen.at(-1).list().map((row) => row.name) };
+}
+
+test("changes made offline show at once in sorted, filtered and limited lists", async () => {
+  const { server, db } = await shop([
+    { key: "a", name: "Apple", price: 1, kind: "fruit", createdAt: "2026-01-03T00:00:00+00:00" },
+    { key: "b", name: "Bread", price: 5, kind: "fruit", createdAt: "2026-01-02T00:00:00+00:00" },
+    { key: "c", name: "Corn", price: 9, kind: "fruit", createdAt: "2026-01-01T00:00:00+00:00" },
+  ]);
+  const newest = await follow(query(ref(db, "goods"), where("kind", "==", "fruit"), orderByChild("createdAt", "desc"), limitToFirst(3)));
+  assert.deepEqual(newest.names(), ["Apple", "Bread", "Corn"]);
+  assert.equal(newest.last().hasPendingWrites, false);
+  server.online = false;
+  const { key } = await push(ref(db, "goods"), { name: "Date", kind: "fruit", price: 3, createdAt: serverTimestamp() });
+  assert.deepEqual(newest.names(), ["Date", "Apple", "Bread"]);
+  assert.equal(newest.last().hasPendingWrites, true);
+  assert.equal(newest.last().list()[0].ownerId, user.id);
+  await push(ref(db, "goods"), { name: "Saw", kind: "tool" });
+  await push(ref(db, "goods"), { name: "Egg", kind: "fruit" }); // createdAt comes from the database later
+  assert.deepEqual(newest.names(), ["Egg", "Date", "Apple"]);
+  await remove(ref(db, "goods/a"));
+  await update(ref(db, `goods/${key}`), { name: "Dates" });
+  assert.deepEqual(newest.names(), ["Egg", "Dates", "Bread"]);
+  await update(ref(db, "goods/b"), { kind: "bakery" });
+  assert.deepEqual(newest.names(), ["Egg", "Dates", "Corn"]);
+  assert.equal(countPendingWrites(db), 6);
+  newest.stop();
+});
+
+test("a refused offline change is reported, taken back and kept", async () => {
+  let locked = true;
+  const { server, client, db } = await shop([{ key: "a", name: "Apple" }], (init) => {
+    if (init.method === "PATCH" && locked) return jsonResponse({ detail: "record not found" }, 404);
+    return null;
+  });
+  const list = await follow(ref(db, "goods"));
+  server.online = false;
+  await update(ref(db, "goods/a"), { name: "Mine" });
+  assert.deepEqual(list.names(), ["Mine"]);
+  const refused = [];
+  const stop = onWriteRejected(db, (write) => refused.push(write));
+  server.online = true;
+  flushDatabaseWrites(client);
+  await settle();
+  assert.deepEqual(list.names(), ["Apple"]);
+  assert.equal(countPendingWrites(db), 0);
+  assert.equal(refused.length, 1);
+  assert.deepEqual([refused[0].type, refused[0].path, refused[0].value, refused[0].error.status], ["update", "goods/a", { name: "Mine" }, 404]);
+  stop();
+
+  // Somebody who listens later still hears of it, and can try again.
+  const later = [];
+  const stopLater = onWriteRejected(db, (write) => later.push(write));
+  await settle();
+  assert.equal(later.length, 1);
+  locked = false;
+  later[0].retry({ name: "Mine again" });
+  assert.deepEqual(list.names(), ["Mine again"]);
+  await settle();
+  assert.deepEqual(server.calls, [["PATCH", "/a", { name: "Mine again" }]]);
+  later[0].retry(); // It is gone, so this does nothing.
+  await settle();
+  assert.equal(server.calls.length, 1);
+  stopLater();
+  list.stop();
+});
+
+test("changes to a row that was refused are refused with it, and can be discarded", async () => {
+  const { server, client, db } = await shop([], (init) => (init.method === "POST" ? jsonResponse({ detail: "not allowed" }, 403) : null));
+  server.online = false;
+  const { key } = await push(ref(db, "goods"), { name: "New" });
+  await update(ref(db, `goods/${key}`), { name: "Newer" });
+  await update(ref(db, "goods/other"), { name: "Fine" });
+  const refused = [];
+  const stop = onWriteRejected(db, (write) => { refused.push([write.type, write.error.message]); write.discard(); });
+  server.online = true;
+  flushDatabaseWrites(client);
+  await settle();
+  assert.deepEqual(refused, [["push", "not allowed"], ["update", "not allowed"]]);
+  assert.deepEqual(server.calls, [["PATCH", "/other", { name: "Fine" }]]);
+  stop();
+  const again = [];
+  onWriteRejected(db, (write) => again.push(write))();
+  await settle();
+  assert.equal(again.length, 0);
+});
+
+test("a server in trouble does not lose offline changes", async () => {
+  let status = 503;
+  const { server, client, db } = await shop([], (init) => (init.method === "POST" && status ? jsonResponse({ detail: "busy" }, status) : null));
+  server.online = false;
+  await push(ref(db, "goods"), { name: "One" });
+  server.online = true;
+  for (status of [503, 429, 500, 0]) {
+    assert.equal(countPendingWrites(db), 1);
+    flushDatabaseWrites(client);
+    await settle();
+  }
+  assert.equal(countPendingWrites(db), 0);
+  assert.equal(server.calls.length, 1);
+});
+
+test("an answer lost on the way does not make an error of a saved row", async () => {
+  let exists = true;
+  const { server, client, db } = await shop([], (init, url) => {
+    if (init.method === "POST") return jsonResponse({ detail: "already exists" }, 409);
+    if (String(url).includes("/rows/")) return exists ? jsonResponse({ record: { key: "x" } }) : jsonResponse({ detail: "record not found" }, 404);
+    return null;
+  });
+  const refused = [];
+  const stop = onWriteRejected(db, (write) => refused.push(write.error.status));
+  for (const known of [true, false]) {
+    exists = known;
+    server.online = false;
+    await push(ref(db, "goods"), { name: "Once" });
+    server.online = true;
+    flushDatabaseWrites(client);
+    await settle();
+    assert.equal(countPendingWrites(db), 0);
+  }
+  assert.deepEqual(refused, [409]); // Another row has the same unique value.
+  stop();
+});
+
+test("changes to one row keep their order, and follow a key that the database chose", async () => {
+  const { server, db } = await shop([], (init, url, { calls }) => {
+    if (init.method !== "POST") return null;
+    calls.push(["POST", "", JSON.parse(init.body).value]);
+    return jsonResponse({ key: "7" }, 201);
+  });
+  server.online = false;
+  const { key } = await push(ref(db, "goods"), { name: "One" });
+  await update(ref(db, `goods/${key}`), { name: "Two" });
+  server.online = true;
+  await update(ref(db, `goods/${key}`), { name: "Three" });
+  await settle();
+  assert.deepEqual(server.calls.slice(0, 2), [["POST", "", { name: "One" }], ["PATCH", "/7", { name: "Two" }]]);
+});
+
+test("offline changes survive a restart", async () => {
+  const saved = createStorage();
+  const { server, db, client } = await shop([{ key: "a", name: "Apple" }]);
+  enableDatabasePersistence(saved);
+  server.online = false;
+  await update(ref(db, "goods/a"), { name: "Pear" });
+  await settle();
+  const text = saved.getItem("baclet:database-cache:v1");
+  assert.match(text, /Pear/);
+  clearDatabaseCache(); // What closing the app does to the memory.
+  saved.setItem("baclet:database-cache:v1", text);
+  assert.equal(countPendingWrites(db), 0);
+  server.online = true;
+  getDatabase(client);
+  enableDatabasePersistence(saved);
+  flushDatabaseWrites(client);
+  await settle();
+  assert.deepEqual(server.calls, [["PATCH", "/a", { name: "Pear" }]]);
+  enableDatabasePersistence(null);
+  clearDatabaseCache();
 });
