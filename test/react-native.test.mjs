@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import test from "node:test";
 
 // Leave only what React Native has, before the SDK loads.
@@ -45,10 +45,10 @@ const phone = (saved = {}) => {
   };
 };
 let app = 0;
-function start({ storage = phone(), browser, answer }) {
+function start({ storage = phone(), browser, answer, crypto: given = crypto }) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => answer(String(url), init);
-  const client = initializeBaclet({ apiUrl: "api.baclet.app/v1/", publishableKey, storage, crypto, browser }, `app-${app += 1}`);
+  const client = initializeBaclet({ apiUrl: "api.baclet.app/v1/", publishableKey, storage, crypto: given, browser }, `app-${app += 1}`);
   globalThis.fetch = originalFetch;
   return client;
 }
@@ -179,4 +179,21 @@ test("queued writes go out as soon as the server answers", async () => {
 
 test("a secret key never works in an app", () => {
   assert.throws(() => new BacletClient({ apiUrl: "x.app", publishableKey, secretKey: `sk_${"a".repeat(43)}` }), /secret key/);
+});
+
+test("random numbers come from whatever function was passed", async () => {
+  const answer = () => json({});
+  const web = webcrypto;
+  define("crypto", web);
+  class Own { byte = 9; getRandomValues(array) { return array.fill(this.byte); } }
+  for (const [name, given, check] of [
+    ["the built-in object", web, (bytes) => bytes.some((byte) => byte !== 0)],
+    ["the built-in function on its own", { getRandomValues: web.getRandomValues }, (bytes) => bytes.some((byte) => byte !== 0)],
+    ["an object that needs itself", new Own(), (bytes) => bytes.every((byte) => byte === 9)],
+    ["a wrapper", { getRandomValues: (array) => array.fill(3) }, (bytes) => bytes.every((byte) => byte === 3)],
+  ]) {
+    const client = start({ answer, crypto: given });
+    assert.ok(check(client.platform.getRandomValues(new Uint8Array(32))), name);
+  }
+  define("crypto", undefined);
 });

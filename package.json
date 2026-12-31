@@ -1,6 +1,6 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.7.1",
+  "version": "0.7.3",
   "description": "BACLET users database SDK for browsers and servers",
   "homepage": "https://baclet.app",
   "repository": {
@@ -77,7 +77,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test"
+    "test": "npm run build && tsc -p typetest && node --test"
   },
   "devDependencies": {
     "typescript": "^5.7.2"

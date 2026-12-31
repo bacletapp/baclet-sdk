@@ -1,7 +1,7 @@
 import { initializeBaclet as initialize } from "../index.js";
 import type { BacletClient, BacletClientOptions, BacletConfig, StorageLike } from "../index.js";
 import { projectIDFromPublishableKey } from "../index.js";
-import type { BacletPlatform, EventStream } from "../platform.js";
+import type { BacletPlatform, EventStream, OwnBytes } from "../platform.js";
 
 /** AsyncStorage from `@react-native-async-storage/async-storage`, or anything shaped like it. */
 export interface AsyncStorageLike {
@@ -13,8 +13,11 @@ export interface AsyncStorageLike {
 export interface ReactNativeConfig extends Omit<BacletConfig, "secretKey"> {
   /** Keeps people signed in after the app restarts. Pass AsyncStorage. */
   storage: AsyncStorageLike;
-  /** Secure random numbers. Pass everything from `expo-crypto`. */
-  crypto: { getRandomValues(array: Uint8Array): Uint8Array };
+  /**
+   * Secure random numbers. Pass everything from `expo-crypto`, or anything with a `getRandomValues` that
+   * fills the array and returns it, such as `globalThis.crypto`. No cast is needed.
+   */
+  crypto: { getRandomValues(array: OwnBytes): Uint8Array };
   /** Shows Google's and other providers' sign-in pages. Pass everything from `expo-web-browser`. */
   browser?: {
     openAuthSessionAsync(url: string, redirectUrl?: string | null): Promise<{ type: string; url?: string }>;
@@ -33,7 +36,11 @@ export function initializeBaclet(config: ReactNativeConfig, name?: string): Bacl
   const saved = createSavedStorage(storage, projectIDFromPublishableKey(config.publishableKey));
   const platform: BacletPlatform = {
     ready: saved.ready,
-    getRandomValues: (array) => crypto.getRandomValues(array),
+    getRandomValues: (array) => {
+      // The built-in function works only on its own object, also when it was passed without it.
+      const builtIn = globalThis.crypto;
+      return (crypto.getRandomValues === builtIn?.getRandomValues ? builtIn : crypto).getRandomValues(array);
+    },
     openStream,
     openSignIn: browser && (async (url, redirectTo) => {
       const result = await browser.openAuthSessionAsync(url, redirectTo);

@@ -271,6 +271,16 @@ To sort newest first, use `orderByChild("createdAt", "desc")`. `limitToFirst(20)
 
 Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It sends waiting writes in order when the connection returns, and lists show them at once with `snapshot.hasPendingWrites` set to `true`. Use `onWriteRejected(db, (write) => ...)` to hear when the server refuses one; it is kept until you call `write.retry()` or `write.discard()`. `countPendingWrites(db)` says how many still wait. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
 
+### JSON columns
+
+Send objects and lists as they are, and read them the same way. Don't call `JSON.stringify` first.
+
+```ts
+await push(ref(db, "orders"), { items: [{ name: "Rice", quantity: 2 }], address: { line1: "12 Allen Ave" } });
+```
+
+A string in a JSON column is read as JSON text, so code that still sends `JSON.stringify(value)` stores the same object. Text that is not valid JSON is refused with status 400. To store a single text, send `JSON.stringify("hello")`.
+
 ---
 
 ## Chat and shared rows

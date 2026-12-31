@@ -1,5 +1,5 @@
 import type { BacletClient, BacletConfig } from "../index.js";
-import type { EventStream } from "../platform.js";
+import type { EventStream, OwnBytes } from "../platform.js";
 /** AsyncStorage from `@react-native-async-storage/async-storage`, or anything shaped like it. */
 export interface AsyncStorageLike {
     getItem(key: string): Promise<string | null>;
@@ -9,9 +9,12 @@ export interface AsyncStorageLike {
 export interface ReactNativeConfig extends Omit<BacletConfig, "secretKey"> {
     /** Keeps people signed in after the app restarts. Pass AsyncStorage. */
     storage: AsyncStorageLike;
-    /** Secure random numbers. Pass everything from `expo-crypto`. */
+    /**
+     * Secure random numbers. Pass everything from `expo-crypto`, or anything with a `getRandomValues` that
+     * fills the array and returns it, such as `globalThis.crypto`. No cast is needed.
+     */
     crypto: {
-        getRandomValues(array: Uint8Array): Uint8Array;
+        getRandomValues(array: OwnBytes): Uint8Array;
     };
     /** Shows Google's and other providers' sign-in pages. Pass everything from `expo-web-browser`. */
     browser?: {

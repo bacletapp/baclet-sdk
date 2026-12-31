@@ -1,4 +1,4 @@
-import { base64URL, decodeQuery, encodeQuery, isReactNative, sha256, type BacletPlatform } from "./platform.js";
+import { base64URL, decodeQuery, encodeQuery, isReactNative, sha256, type BacletPlatform, type OwnBytes } from "./platform.js";
 
 export type { BacletPlatform, EventStream } from "./platform.js";
 
@@ -365,7 +365,7 @@ const oauthReasons: Record<string, string> = {
 /** Proves that the app that finishes a sign-in is the one that started it. */
 async function createPKCE(platform?: BacletPlatform): Promise<{ verifier: string; challenge: string }> {
   const crypto = globalThis.crypto;
-  const random = platform?.getRandomValues ?? (crypto?.getRandomValues ? (array: Uint8Array) => crypto.getRandomValues(array) : null);
+  const random = platform?.getRandomValues ?? (crypto?.getRandomValues ? (array: OwnBytes) => crypto.getRandomValues(array) : null);
   if (!random) {
     throw new BacletError("Secure random numbers are missing. In React Native, initialize with @baclet/sdk/react-native.", 500);
   }

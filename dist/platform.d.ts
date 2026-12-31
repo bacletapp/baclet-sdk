@@ -1,9 +1,15 @@
+/**
+ * Bytes in memory that nobody shares, which is what `new Uint8Array(32)` gives. Since TypeScript 5.7 that is
+ * a type of its own, and some random number functions take nothing else. Written this way, because older
+ * versions can't read `Uint8Array<ArrayBuffer>`.
+ */
+export type OwnBytes = ReturnType<Uint8Array["slice"]>;
 /** What the SDK needs from a platform that is not a browser, such as React Native. */
 export interface BacletPlatform {
     /** Resolves once saved values can be read from storage. */
     ready?: Promise<void>;
     /** Fills the array with secure random bytes. */
-    getRandomValues?: (array: Uint8Array) => Uint8Array;
+    getRandomValues?: (array: OwnBytes) => Uint8Array;
     /** Opens a stream of server events. Its headers carry the keys, which keeps them out of URLs. */
     openStream?: (url: string, headers: Record<string, string>) => EventStream;
     /** Shows the provider's page and returns the address it ends at, or null if the person closed it. */

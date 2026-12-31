@@ -12,7 +12,11 @@ export function initializeBaclet(config, name) {
     const saved = createSavedStorage(storage, projectIDFromPublishableKey(config.publishableKey));
     const platform = {
         ready: saved.ready,
-        getRandomValues: (array) => crypto.getRandomValues(array),
+        getRandomValues: (array) => {
+            // The built-in function works only on its own object, also when it was passed without it.
+            const builtIn = globalThis.crypto;
+            return (crypto.getRandomValues === builtIn?.getRandomValues ? builtIn : crypto).getRandomValues(array);
+        },
         openStream,
         openSignIn: browser && (async (url, redirectTo) => {
             const result = await browser.openAuthSessionAsync(url, redirectTo);
