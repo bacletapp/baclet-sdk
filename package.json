@@ -1,6 +1,6 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "BACLET users database SDK for browsers and servers",
   "homepage": "https://baclet.app",
   "repository": {
@@ -58,6 +58,15 @@
       "types": "./dist/react-native/index.d.ts",
       "import": "./dist/react-native/index.js",
       "default": "./dist/react-native/index.js"
+    },
+    "./push": {
+      "types": "./dist/push/index.d.ts",
+      "import": "./dist/push/index.js",
+      "default": "./dist/push/index.js"
+    },
+    "./expo": {
+      "types": "./dist/expo/index.d.cts",
+      "default": "./dist/expo/index.cjs"
     }
   },
   "files": [

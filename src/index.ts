@@ -422,6 +422,11 @@ export class BacletError extends Error {
   }
 }
 
+/** The phone's push token, and the last notification that was tapped. */
+export type SavedValue = "push_token" | "push_opened";
+
+const FORGET_PHONE_MS = 4000;
+
 export class BacletClient {
   readonly apiUrl: string;
   readonly publishableKey: string;
@@ -901,6 +906,7 @@ export class BacletClient {
 
   async signOut(): Promise<void> {
     if (this.platform?.ready) await this.platform.ready;
+    if (this.readTokens()) await this.forgetPhone();
     const tokens = this.readTokens();
     if (!tokens) {
       this.clearSession();
@@ -913,6 +919,31 @@ export class BacletClient {
     } finally {
       this.clearSession();
     }
+  }
+
+  /** Stops this person's notifications on this phone, while the session still allows it. */
+  private async forgetPhone(): Promise<void> {
+    const token = this.saved("push_token");
+    if (!token) return;
+    const removed = this.dataRequest(`/v1/projects/${this.projectID}/push/devices`, { method: "DELETE", body: { token } }).then(
+      () => this.save("push_token", null),
+      () => {},
+    );
+    // A slow connection must not keep a person signed in.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([removed, new Promise((resolve) => { timer = setTimeout(resolve, FORGET_PHONE_MS); })]);
+    clearTimeout(timer);
+  }
+
+  /** Reads a small value that a part of the SDK keeps on this device. */
+  saved(name: SavedValue): string | null {
+    return this.tokenStorage.getItem(`baclet:${this.projectID}:${name}`);
+  }
+
+  save(name: SavedValue, value: string | null): void {
+    const key = `baclet:${this.projectID}:${name}`;
+    if (value === null) this.tokenStorage.removeItem(key);
+    else this.tokenStorage.setItem(key, value);
   }
 
   /** Calls the listener with the current session right away, then on every change. */

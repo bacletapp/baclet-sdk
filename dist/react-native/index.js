@@ -35,7 +35,7 @@ function createSavedStorage(storage, projectID) {
         if (value !== null && !values.has(key))
             values.set(key, value);
     };
-    const keys = ["tokens", "user", "expires_at", "oauth_verifier"].map((key) => `baclet:${projectID}:${key}`);
+    const keys = ["tokens", "user", "expires_at", "oauth_verifier", "push_token", "push_opened"].map((key) => `baclet:${projectID}:${key}`);
     return {
         ready: Promise.all(keys.map(load)).then(() => { }, () => { }),
         storage: {

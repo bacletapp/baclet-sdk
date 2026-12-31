@@ -8,7 +8,7 @@
 - **Framework agnostic** — use it with React, Next.js, Vue, Svelte, or plain JavaScript.
 - **Session-aware** — access tokens, refresh tokens, and user state are managed for you.
 - **Portable storage** — browser `localStorage` by default, in-memory fallback everywhere else.
-- **Small surface area** — one client with `auth`, `database`, `storage`, `realtime`, and `cache` subpaths.
+- **Small surface area** — one client with `auth`, `database`, `storage`, `functions`, `push`, `realtime`, and `cache` subpaths.
 
 **Links:** [Website](https://baclet.app) · [GitHub](https://github.com/bacletapp/baclet-sdk) · [Issues](https://github.com/bacletapp/baclet-sdk/issues)
 
@@ -402,6 +402,57 @@ Add the function's URL in the dashboard under Functions to get its signing secre
 
 ---
 
+## Push notifications
+
+Android apps built with Expo SDK 53 or later. No Firebase account is needed. iPhone comes later.
+
+1. Add the app's package name in the dashboard under Push.
+2. Run `npx expo install expo-notifications` and add both plugins to `app.json`. `android.package` must be set too.
+
+```json
+"plugins": ["expo-notifications", ["@baclet/sdk/expo", { "push": true }]]
+```
+
+The plugin reads `EXPO_PUBLIC_BACLET_API_URL` and `EXPO_PUBLIC_BACLET_PUBLISHABLE_KEY`. Do not set `android.googleServicesFile`. Make a new build afterwards, because Expo Go cannot receive notifications.
+
+3. Turn it on after sign-in, and each time the app starts:
+
+```ts
+import * as Notifications from "expo-notifications";
+import { enablePush, getPush } from "@baclet/sdk/push";
+
+const result = await enablePush(getPush(baclet), {
+  notifications: Notifications,
+  onOpen: ({ url }) => router.push(url), // "/" when the message has no url
+  shouldShow: ({ url }) => url !== `/chats/${openChatId}`, // optional, while the app is open
+});
+if (!result.enabled) console.log(result.code, result.reason); // denied, signed_out or unsupported
+```
+
+`signOut()` removes the phone before the session ends.
+
+Send from your server or a function, with the secret key. An app can never send:
+
+```ts
+import { getPush, sendPush } from "@baclet/sdk/push";
+
+await sendPush(getPush(admin), { to: userId, title: "On its way", body: "Arriving today", url: "/orders/42", data: { id: 42 } });
+```
+
+Or add a rule, which needs no server code, in the dashboard under Push:
+
+```json
+{ "when": "orders.created", "to": "participants", "title": "New order", "body": "{{customerName}} ordered for ₦{{total}}", "url": "/store" }
+```
+
+- `when` is a table and `created` or `updated`. `to` is `participants`, `owner` or a field that holds a user ID.
+- For `updated`, `"changed": "status"` sends only when that field got another value. `"if": [{ "field": "status", "op": "==", "value": "ready" }]` adds conditions.
+- Whoever made the change gets nothing.
+- Only writes through the SDK or the data API start rules. Changes in the dashboard, through the MCP or with direct SQL do not.
+- Google can read the text, so leave out passwords, codes and private details.
+
+---
+
 ## Sessions and state
 
 ### Session methods
@@ -587,6 +638,7 @@ import { getDatabase, ref, onValue } from "@baclet/sdk/database";
 import { getStorage, ref as storageRef, uploadBytes } from "@baclet/sdk/storage";
 import { getFunctions, httpsCallable } from "@baclet/sdk/functions";
 import { createFunction, FunctionError } from "@baclet/sdk/functions/server";
+import { enablePush, getPush, sendPush } from "@baclet/sdk/push";
 import { subscribeSnapshot } from "@baclet/sdk/realtime";
 import { clearDatabaseCache, enableDatabasePersistence } from "@baclet/sdk/cache";
 ```

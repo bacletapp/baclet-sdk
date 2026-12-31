@@ -225,6 +225,8 @@ export declare class BacletError extends Error {
     readonly details: unknown;
     constructor(message: string, status: number, details?: unknown);
 }
+/** The phone's push token, and the last notification that was tapped. */
+export type SavedValue = "push_token" | "push_opened";
 export declare class BacletClient {
     readonly apiUrl: string;
     readonly publishableKey: string;
@@ -282,6 +284,11 @@ export declare class BacletClient {
     getUserByToken(accessToken: string): Promise<BacletUser>;
     signOutWithTokens(accessToken: string, refreshToken?: string): Promise<MessageResponse>;
     signOut(): Promise<void>;
+    /** Stops this person's notifications on this phone, while the session still allows it. */
+    private forgetPhone;
+    /** Reads a small value that a part of the SDK keeps on this device. */
+    saved(name: SavedValue): string | null;
+    save(name: SavedValue, value: string | null): void;
     /** Calls the listener with the current session right away, then on every change. */
     onAuthStateChanged(listener: AuthStateListener): () => void;
     private authPath;
