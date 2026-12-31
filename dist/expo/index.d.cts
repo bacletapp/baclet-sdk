@@ -1,7 +1,7 @@
 declare namespace withBaclet {
     interface Options {
-        /** Set to true to receive push notifications. */
-        push?: boolean;
+        /** Set to true to receive push notifications, or name the one platform that receives them. */
+        push?: boolean | "android" | "ios";
         /** Your API URL. By default it comes from EXPO_PUBLIC_BACLET_API_URL. */
         apiUrl?: string;
         /** Your publishable key. By default it comes from EXPO_PUBLIC_BACLET_PUBLISHABLE_KEY. */

@@ -1,6 +1,6 @@
 {
   "name": "@baclet/sdk",
-  "version": "0.6.1",
+  "version": "0.7.1",
   "description": "BACLET users database SDK for browsers and servers",
   "homepage": "https://baclet.app",
   "repository": {
@@ -64,13 +64,15 @@
       "import": "./dist/push/index.js",
       "default": "./dist/push/index.js"
     },
+    "./push/worker.js": "./worker/baclet-push.js",
     "./expo": {
       "types": "./dist/expo/index.d.cts",
       "default": "./dist/expo/index.cjs"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "worker"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

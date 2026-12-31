@@ -41,7 +41,7 @@ async function setupFile(pkg, options) {
     }
     const text = await response.text();
     if (response.status === 404)
-        stop(`${pkg} is not registered for push notifications. Add it in the Baclet dashboard, under Push, and build again.`);
+        stop(`${pkg} is not registered for push notifications. Add it in the Baclet dashboard, under Push, and build again. If only your iPhone app gets notifications, set push to "ios" in this plugin.`);
     let body;
     try {
         body = JSON.parse(text);
@@ -66,7 +66,7 @@ function applyPlugin(gradle) {
 }
 function refuseOwnFirebase(config) {
     if (config.android?.googleServicesFile) {
-        stop("this app sets android.googleServicesFile, so it has a Firebase project of its own. Remove that line to use Baclet's push notifications, or remove \"push\" from this plugin.");
+        stop("this app sets android.googleServicesFile, so it has a Firebase project of its own. Remove that line to use Baclet's push notifications, or set \"push\" to \"ios\" in this plugin if only your iPhone app gets them.");
     }
 }
 /** Prepares an Expo app for Baclet's push notifications while `expo prebuild` or EAS Build runs. */
@@ -74,7 +74,24 @@ function withBaclet(config, options) {
     if (!options?.push)
         return config;
     // Checked here as well, because Expo copies that file before this plugin's own step runs.
-    refuseOwnFirebase(config);
+    if (options.push !== "ios")
+        refuseOwnFirebase(config);
+    let changed = config;
+    if (options.push !== "android")
+        changed = withIPhone(changed);
+    if (options.push !== "ios")
+        changed = withAndroid(changed, options);
+    return changed;
+}
+/** An iPhone app needs no file from Baclet, and expo-notifications adds the entitlement itself. */
+function withIPhone(config) {
+    return configPlugins().withEntitlementsPlist(config, (mod) => {
+        if (!mod.ios?.bundleIdentifier)
+            stop("set ios.bundleIdentifier in app.json, for example \"com.mycompany.shop\".");
+        return mod;
+    });
+}
+function withAndroid(config, options) {
     const { withAppBuildGradle, withDangerousMod, withProjectBuildGradle } = configPlugins();
     const groovy = (edit) => (mod) => {
         if (mod.modResults.language !== "groovy")

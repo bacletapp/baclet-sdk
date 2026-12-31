@@ -404,16 +404,19 @@ Add the function's URL in the dashboard under Functions to get its signing secre
 
 ## Push notifications
 
-Android apps built with Expo SDK 53 or later. No Firebase account is needed. iPhone comes later.
+Android, iPhone and browsers, with the same code. Expo apps need Expo SDK 53 or later.
 
-1. Add the app's package name in the dashboard under Push.
-2. Run `npx expo install expo-notifications` and add both plugins to `app.json`. `android.package` must be set too.
+1. Add each app in the dashboard under Push:
+   - **Android**: the package name. No Firebase account is needed.
+   - **iPhone**: the bundle ID, the team ID, the key ID and the .p8 file of a key with Apple Push Notifications service. You need a paid Apple Developer account. Upload the key only in the dashboard, and never paste it into a chat.
+   - **Browsers**: turn it on. There is nothing to enter.
+2. For an Expo app, run `npx expo install expo-notifications` and add both plugins to `app.json`. Set `android.package` and `ios.bundleIdentifier` for the platforms you build.
 
 ```json
 "plugins": ["expo-notifications", ["@baclet/sdk/expo", { "push": true }]]
 ```
 
-The plugin reads `EXPO_PUBLIC_BACLET_API_URL` and `EXPO_PUBLIC_BACLET_PUBLISHABLE_KEY`. Do not set `android.googleServicesFile`. Make a new build afterwards, because Expo Go cannot receive notifications.
+For Android, the plugin reads `EXPO_PUBLIC_BACLET_API_URL` and `EXPO_PUBLIC_BACLET_PUBLISHABLE_KEY`. Do not set `android.googleServicesFile`. If only the iPhone app gets notifications, use `"push": "ios"`. Make a new build afterwards, because Expo Go cannot receive notifications.
 
 3. Turn it on after sign-in, and each time the app starts:
 
@@ -426,10 +429,32 @@ const result = await enablePush(getPush(baclet), {
   onOpen: ({ url }) => router.push(url), // "/" when the message has no url
   shouldShow: ({ url }) => url !== `/chats/${openChatId}`, // optional, while the app is open
 });
-if (!result.enabled) console.log(result.code, result.reason); // denied, signed_out or unsupported
+if (!result.enabled) console.log(result.code, result.reason); // denied, signed_out, unsupported or needs_click
 ```
 
-Always include this step when you build the app. Some phones, such as Tecno, Infinix and Xiaomi, stop apps to save battery, and then notifications do not show. Ask the person once to let the app run in the background, after `enablePush` returns `enabled: true`, and keep a "Notifications not arriving?" button in the app's settings:
+When `code` is `denied` and `canAskAgain` is `false`, the app cannot ask again. This is always so on an iPhone. Show a button that calls `Linking.openSettings()`.
+
+### Websites
+
+Copy the service worker to your public folder, and leave out `notifications`:
+
+```bash
+cp node_modules/@baclet/sdk/worker/baclet-push.js public/
+```
+
+```ts
+button.onclick = () =>
+  enablePush(getPush(baclet), {
+    onOpen: ({ url }) => router.push(url),
+    icon: "/icon.png", // optional
+  });
+```
+
+Browsers ask only after a click, so the first call comes from a button. Without a click the result is `needs_click`. Also call it each time the site loads: when the person has agreed already, it needs no click. It works on https and on localhost. On an iPhone, people add the site to the Home Screen first and open it from there.
+
+### Android: run in the background
+
+Always include this step in an Android app. iPhones and browsers do not need it. Some phones, such as Tecno, Infinix and Xiaomi, stop apps to save battery, and then notifications do not show. Ask the person once to let the app run in the background, after `enablePush` returns `enabled: true`, and keep a "Notifications not arriving?" button in the app's settings:
 
 ```ts
 import AsyncStorage from "@react-native-async-storage/async-storage";

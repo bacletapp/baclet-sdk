@@ -1,5 +1,6 @@
 import { BacletError, getBaclet } from "../index.js";
 import type { BacletClient } from "../index.js";
+import { enableWebPush } from "./web.js";
 
 export interface Push {
   readonly client: BacletClient;
@@ -42,7 +43,7 @@ interface ExpoResponse {
 /** The parts of `expo-notifications` that Baclet uses. Pass everything from it. */
 export interface ExpoNotificationsLike {
   getPermissionsAsync(): Promise<{ granted: boolean; canAskAgain?: boolean }>;
-  requestPermissionsAsync(): Promise<{ granted: boolean }>;
+  requestPermissionsAsync(): Promise<{ granted: boolean; canAskAgain?: boolean }>;
   setNotificationChannelAsync(id: string, channel: { name: string; importance: number }): Promise<unknown>;
   getDevicePushTokenAsync(): Promise<{ type: string; data: unknown }>;
   unregisterForNotificationsAsync(): Promise<void>;
@@ -61,8 +62,11 @@ export interface ExpoNotificationsLike {
 }
 
 export interface EnablePushOptions {
-  /** Everything from `expo-notifications`: `import * as Notifications from "expo-notifications"`. */
-  notifications: ExpoNotificationsLike;
+  /**
+   * For Android and iPhone: everything from `expo-notifications`, as in
+   * `import * as Notifications from "expo-notifications"`. A website needs none.
+   */
+  notifications?: ExpoNotificationsLike;
   /** Runs once for each notification that the person taps, also when the tap started the app. */
   onOpen?: (notification: PushNotification) => void;
   /**
@@ -72,14 +76,29 @@ export interface EnablePushOptions {
   shouldShow?: (notification: PushNotification) => boolean | Promise<boolean>;
   /** The name of the notification channel in Android's settings. It is "Notifications" by default. */
   channelName?: string;
+  /** For websites: where the service worker is. It is `/baclet-push.js` by default. */
+  worker?: string;
+  /** For websites: the picture in the notification, such as `/icon.png`. */
+  icon?: string;
 }
 
 export type EnablePushResult =
   | { enabled: true }
   | {
       enabled: false;
-      /** `denied`: the person said no. `unsupported`: this is not an Android app that can get them. */
-      code: "denied" | "signed_out" | "unsupported";
+      /** The person said no. */
+      code: "denied";
+      /** False when the app cannot ask again. Then show a button that opens the settings, with `Linking.openSettings()`. */
+      canAskAgain: boolean;
+      reason: string;
+    }
+  | {
+      enabled: false;
+      /**
+       * `unsupported`: this app, phone or browser cannot get them. `needs_click`: a website may ask only
+       * after a click, so call enablePush from a button.
+       */
+      code: "signed_out" | "unsupported" | "needs_click";
       /** Why, in words for a developer. */
       reason: string;
     };
@@ -104,17 +123,19 @@ export async function sendPush(push: Push, message: PushMessage): Promise<{ phon
 }
 
 interface Enabled {
-  options: EnablePushOptions;
+  options: NativeOptions;
   /** The person and the token that the server knows. */
   registered?: string;
   opened: Set<string>;
 }
 
+type NativeOptions = EnablePushOptions & { notifications: ExpoNotificationsLike };
+
 const enabled = new WeakMap<BacletClient, Enabled>();
 
 /**
- * Turns on notifications for the person who is signed in on this phone. Call it after sign-in and
- * each time the app starts. Calling it again is safe.
+ * Turns on notifications for the person who is signed in on this phone or browser. Call it after sign-in
+ * and each time the app starts. Calling it again is safe.
  */
 export async function enablePush(push: Push, options: EnablePushOptions): Promise<EnablePushResult> {
   const { client } = push;
@@ -123,36 +144,53 @@ export async function enablePush(push: Push, options: EnablePushOptions): Promis
     console.warn(`Baclet push notifications are off: ${reason}`);
     return { enabled: false, code: "unsupported", reason };
   };
+  const signedOut: EnablePushResult = { enabled: false, code: "signed_out", reason: "Nobody is signed in. Call enablePush after sign-in." };
   if (client.secretKey) return unsupported("A server has no notifications to show. Use sendPush there.");
-  if (typeof document !== "undefined" || !nativeModules()) return unsupported("They work in Android apps built with Expo, not on the web.");
+  // Nothing is awaited before the browser's question, which has to answer a click.
+  if (typeof document !== "undefined") return isSignedIn(client) ? enableWebPush(client, options, unsupported) : signedOut;
+  if (!nativeModules()) return unsupported("They work in apps built with Expo, and in browsers.");
   if (nativeModules()?.ExpoGo) {
-    return unsupported("Expo Go cannot receive them. Make a development build with `npx expo run:android` or EAS Build.");
+    return unsupported("Expo Go cannot receive them. Make a development build with `npx expo run:android`, `npx expo run:ios` or EAS Build.");
   }
+  if (!notifications) return unsupported("Pass everything from expo-notifications as `notifications`.");
   if (client.platform?.ready) await client.platform.ready;
-  if (!isSignedIn(client)) return { enabled: false, code: "signed_out", reason: "Nobody is signed in. Call enablePush after sign-in." };
+  if (!isSignedIn(client)) return signedOut;
 
+  const native: NativeOptions = { ...options, notifications };
   let state = enabled.get(client);
-  if (state) state.options = options;
-  else enabled.set(client, (state = { options, opened: new Set() }));
-  const current = state;
+  if (state) state.options = native;
+  else enabled.set(client, (state = { options: native, opened: new Set() }));
 
-  // Android asks for permission only once there is a channel.
-  await notifications.setNotificationChannelAsync(CHANNEL, { name: options.channelName ?? "Notifications", importance: HIGH_IMPORTANCE });
-  let token: { type: string; data: unknown };
-  try {
-    token = await notifications.getDevicePushTokenAsync();
-  } catch (error) {
-    return unsupported(`This phone gave no push token. The app needs the @baclet/sdk/expo plugin and a new build, and the phone needs Google Play. ${error instanceof Error ? error.message : ""}`.trim());
+  const ios = isIPhone();
+  const getToken = async (): Promise<{ type: string; data: unknown } | EnablePushResult> => {
+    try {
+      const token = await notifications.getDevicePushTokenAsync();
+      if (token.type === (ios ? "ios" : "android")) return token;
+      return unsupported("Baclet sends to Android phones, iPhones and browsers.");
+    } catch (error) {
+      const why = ios
+        ? "This iPhone gave no push token. The app needs the expo-notifications plugin and a new build that is signed with your Apple Developer account."
+        : "This phone gave no push token. The app needs the @baclet/sdk/expo plugin and a new build, and the phone needs Google Play.";
+      return unsupported(`${why} ${error instanceof Error ? error.message : ""}`.trim());
+    }
+  };
+  let token: Awaited<ReturnType<typeof getToken>> | undefined;
+  if (!ios) {
+    // Android asks for permission only once there is a channel.
+    await notifications.setNotificationChannelAsync(CHANNEL, { name: options.channelName ?? "Notifications", importance: HIGH_IMPORTANCE });
+    token = await getToken();
+    if ("enabled" in token) return token;
   }
-  if (token.type !== "android") return unsupported("Baclet sends to Android for now. iPhone comes later.");
-
-  listen(client, current);
+  listen(client, state);
   let permission = await notifications.getPermissionsAsync();
   if (!permission.granted && permission.canAskAgain !== false) permission = await notifications.requestPermissionsAsync();
   if (!permission.granted) {
-    return { enabled: false, code: "denied", reason: "The person does not allow notifications. They can turn them on in the phone's settings." };
+    // An iPhone asks once in the app's life.
+    return { enabled: false, code: "denied", canAskAgain: !ios && permission.canAskAgain !== false, reason: "The person does not allow notifications. They can turn them on in the phone's settings." };
   }
-  await register(client, current, token.data);
+  token ??= await getToken();
+  if ("enabled" in token) return token;
+  await register(client, state, token.data);
   return { enabled: true };
 }
 
@@ -211,13 +249,13 @@ async function register(client: BacletClient, state: Enabled, token: unknown): P
   if (state.registered === key) return;
   const modules = nativeModules();
   const pkg = modules?.ExpoApplication?.applicationId;
-  if (typeof pkg !== "string") throw new BacletError("Baclet could not read the app's package name. Use Expo SDK 53 or newer, with expo-notifications.", 500);
+  if (typeof pkg !== "string") throw new BacletError("Baclet could not read the app's package name or bundle ID. Use Expo SDK 53 or newer, with expo-notifications.", 500);
   const name = modules?.ExponentConstants?.deviceName;
   // Saved first, so that a sign-out in the meantime removes it too.
   client.save("push_token", token);
   await client.dataRequest(`/v1/projects/${client.projectID}/push/devices`, {
     method: "POST",
-    body: { token, package: pkg, platform: "android", name: typeof name === "string" ? name : undefined },
+    body: { token, package: pkg, platform: isIPhone() ? "ios" : "android", name: typeof name === "string" ? name : undefined },
   });
   state.registered = key;
 }
@@ -228,11 +266,16 @@ function read(notification: ExpoNotification): PushNotification {
   return { title: title ?? "", body: body ?? "", url: typeof url === "string" && url ? url : "/", data: rest };
 }
 
+function isIPhone(): boolean {
+  const platform = nativeModules()?.ExponentConstants?.platform as { ios?: unknown } | undefined;
+  return Boolean(platform?.ios);
+}
+
 function isSignedIn(client: BacletClient): boolean {
   return client.dataScope !== client.publishableKey;
 }
 
-/** Expo's native modules. There are none on the web or on a server. */
+/** Expo's native modules. There are none on a server. */
 function nativeModules(): Record<string, Record<string, unknown> | undefined> | undefined {
   return (globalThis as { expo?: { modules?: Record<string, Record<string, unknown> | undefined> } }).expo?.modules;
 }

@@ -43,6 +43,7 @@ export interface ExpoNotificationsLike {
     }>;
     requestPermissionsAsync(): Promise<{
         granted: boolean;
+        canAskAgain?: boolean;
     }>;
     setNotificationChannelAsync(id: string, channel: {
         name: string;
@@ -70,8 +71,11 @@ export interface ExpoNotificationsLike {
     } | null): void;
 }
 export interface EnablePushOptions {
-    /** Everything from `expo-notifications`: `import * as Notifications from "expo-notifications"`. */
-    notifications: ExpoNotificationsLike;
+    /**
+     * For Android and iPhone: everything from `expo-notifications`, as in
+     * `import * as Notifications from "expo-notifications"`. A website needs none.
+     */
+    notifications?: ExpoNotificationsLike;
     /** Runs once for each notification that the person taps, also when the tap started the app. */
     onOpen?: (notification: PushNotification) => void;
     /**
@@ -81,13 +85,27 @@ export interface EnablePushOptions {
     shouldShow?: (notification: PushNotification) => boolean | Promise<boolean>;
     /** The name of the notification channel in Android's settings. It is "Notifications" by default. */
     channelName?: string;
+    /** For websites: where the service worker is. It is `/baclet-push.js` by default. */
+    worker?: string;
+    /** For websites: the picture in the notification, such as `/icon.png`. */
+    icon?: string;
 }
 export type EnablePushResult = {
     enabled: true;
 } | {
     enabled: false;
-    /** `denied`: the person said no. `unsupported`: this is not an Android app that can get them. */
-    code: "denied" | "signed_out" | "unsupported";
+    /** The person said no. */
+    code: "denied";
+    /** False when the app cannot ask again. Then show a button that opens the settings, with `Linking.openSettings()`. */
+    canAskAgain: boolean;
+    reason: string;
+} | {
+    enabled: false;
+    /**
+     * `unsupported`: this app, phone or browser cannot get them. `needs_click`: a website may ask only
+     * after a click, so call enablePush from a button.
+     */
+    code: "signed_out" | "unsupported" | "needs_click";
     /** Why, in words for a developer. */
     reason: string;
 };
@@ -100,8 +118,8 @@ export declare function sendPush(push: Push, message: PushMessage): Promise<{
     phones: number;
 }>;
 /**
- * Turns on notifications for the person who is signed in on this phone. Call it after sign-in and
- * each time the app starts. Calling it again is safe.
+ * Turns on notifications for the person who is signed in on this phone or browser. Call it after sign-in
+ * and each time the app starts. Calling it again is safe.
  */
 export declare function enablePush(push: Push, options: EnablePushOptions): Promise<EnablePushResult>;
 export {};

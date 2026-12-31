@@ -88,7 +88,7 @@ test("enablePush asks, makes the channel, and registers the phone once", async (
 test("a person who says no is not registered", async () => {
   const { client, devices } = await start();
   const result = await enablePush(getPush(client), { notifications: fakeNotifications({ answer: false }) });
-  assert.equal(result.code, "denied");
+  assert.deepEqual([result.code, result.canAskAgain], ["denied", true]);
   assert.equal(devices().length, 0);
 });
 
@@ -144,6 +144,40 @@ test("being offline does not turn a signed-in person's notifications off", async
   assert.deepEqual(await enablePush(getPush(client), { notifications }), { enabled: true });
 });
 
+const onIPhone = () => { modules.ExponentConstants = { deviceName: "iPhone", platform: { ios: {} } }; };
+const onAndroid = () => { modules.ExponentConstants = { deviceName: "Pixel 9", platform: { android: {} } }; };
+
+test("an iPhone asks first, needs no channel, and works like Android after that", async () => {
+  onIPhone();
+  try {
+    const { client, requests, devices } = await start();
+    const opened = [];
+    const notifications = fakeNotifications({ type: "ios", token: "ab".repeat(32), last: tap("i1") });
+    assert.deepEqual(await enablePush(getPush(client), { notifications, onOpen: (n) => opened.push(n.url) }), { enabled: true });
+    assert.deepEqual(notifications.phone.calls, ["ask", "token"]);
+    assert.deepEqual(devices()[0].body, { token: "ab".repeat(32), package: "com.shop.app", platform: "ios", name: "iPhone" });
+    notifications.phone.taps[0](tap("i1"));
+    assert.deepEqual(opened, ["/orders/1"]);
+    notifications.phone.tokens[0]({ type: "ios", data: "cd".repeat(32) });
+    await settle();
+    assert.equal(devices().at(-1).body.token, "cd".repeat(32));
+    requests.length = 0;
+    await client.auth.signOut();
+    assert.deepEqual(requests.map((r) => r.method + r.path), ["DELETE/v1/projects/push/devices", "POST/v1/auth/logout"]);
+
+    const no = await start();
+    const refused = fakeNotifications({ type: "ios", answer: false });
+    const result = await enablePush(getPush(no.client), { notifications: refused });
+    assert.deepEqual([result.code, result.canAskAgain], ["denied", false]);
+    assert.ok(!refused.phone.calls.includes("token"));
+    assert.equal(no.devices().length, 0);
+    const failed = await enablePush(getPush(no.client), { notifications: fakeNotifications({ type: "ios", token: new Error("no valid aps-environment entitlement") }) });
+    assert.match(failed.reason, /signed with your Apple Developer account.*aps-environment/);
+  } finally {
+    onAndroid();
+  }
+});
+
 test("each tap opens once, also one that started the app", async () => {
   const opened = [];
   const onOpen = (n) => opened.push(n);
@@ -184,7 +218,8 @@ test("the app decides what shows while it is open", async () => {
 test("where push cannot work, nothing happens and the reason is clear", async () => {
   const { client, requests } = await start();
   const never = new Proxy({}, { get: (_, name) => { throw new Error(`called ${String(name)}`); } });
-  const why = async (notifications = never) => {
+  const why = async (...args) => {
+    const notifications = args.length ? args[0] : never;
     warnings.length = 0;
     const result = await enablePush(getPush(client), { notifications });
     assert.equal(result.enabled, false);
@@ -195,15 +230,11 @@ test("where push cannot work, nothing happens and the reason is clear", async ()
   modules.ExpoGo = {};
   assert.match(await why(), /Expo Go/);
   delete modules.ExpoGo;
-  define("document", {});
-  assert.match(await why(), /not on the web/);
-  delete globalThis.document;
   define("expo", undefined);
   assert.match(await why(), /Expo/);
   define("expo", { modules });
-  const iphone = fakeNotifications({ type: "ios" });
-  assert.match(await why(iphone), /iPhone/);
-  assert.ok(!iphone.phone.calls.includes("ask"));
+  assert.match(await why(fakeNotifications({ type: "tv" })), /Android phones, iPhones and browsers/);
+  assert.match(await why(undefined), /expo-notifications/);
   assert.match(await why(fakeNotifications({ token: new Error("Default FirebaseApp is not initialized") })), /plugin and a new build.*FirebaseApp/);
   assert.equal(requests.length, 0);
   const out = await start({ id: null });
@@ -232,4 +263,5 @@ test("the build plugin loads with require() and does nothing until push is on", 
   assert.equal(plugin(config), config);
   assert.equal(plugin(config, { push: false }), config);
   assert.throws(() => plugin({ android: { googleServicesFile: "./x.json" } }, { push: true }), /a Firebase project of its own/);
+  assert.throws(() => plugin({ android: { googleServicesFile: "./x.json" } }, { push: "ios" }), /expo was not found/);
 });

@@ -4,8 +4,8 @@ declare const process: { env: Record<string, string | undefined>; cwd(): string 
 
 namespace withBaclet {
   export interface Options {
-    /** Set to true to receive push notifications. */
-    push?: boolean;
+    /** Set to true to receive push notifications, or name the one platform that receives them. */
+    push?: boolean | "android" | "ios";
     /** Your API URL. By default it comes from EXPO_PUBLIC_BACLET_API_URL. */
     apiUrl?: string;
     /** Your publishable key. By default it comes from EXPO_PUBLIC_BACLET_PUBLISHABLE_KEY. */
@@ -53,7 +53,7 @@ async function setupFile(pkg: string, options: withBaclet.Options): Promise<stri
     return stop(`could not reach ${base}. ${error instanceof Error ? error.message : ""}`.trim());
   }
   const text = await response.text();
-  if (response.status === 404) stop(`${pkg} is not registered for push notifications. Add it in the Baclet dashboard, under Push, and build again.`);
+  if (response.status === 404) stop(`${pkg} is not registered for push notifications. Add it in the Baclet dashboard, under Push, and build again. If only your iPhone app gets notifications, set push to "ios" in this plugin.`);
   let body: any;
   try {
     body = JSON.parse(text);
@@ -77,7 +77,7 @@ function applyPlugin(gradle: string): string {
 
 function refuseOwnFirebase(config: any): void {
   if (config.android?.googleServicesFile) {
-    stop("this app sets android.googleServicesFile, so it has a Firebase project of its own. Remove that line to use Baclet's push notifications, or remove \"push\" from this plugin.");
+    stop("this app sets android.googleServicesFile, so it has a Firebase project of its own. Remove that line to use Baclet's push notifications, or set \"push\" to \"ios\" in this plugin if only your iPhone app gets them.");
   }
 }
 
@@ -85,7 +85,22 @@ function refuseOwnFirebase(config: any): void {
 function withBaclet<Config>(config: Config, options?: withBaclet.Options | void): Config {
   if (!options?.push) return config;
   // Checked here as well, because Expo copies that file before this plugin's own step runs.
-  refuseOwnFirebase(config);
+  if (options.push !== "ios") refuseOwnFirebase(config);
+  let changed: any = config;
+  if (options.push !== "android") changed = withIPhone(changed);
+  if (options.push !== "ios") changed = withAndroid(changed, options);
+  return changed;
+}
+
+/** An iPhone app needs no file from Baclet, and expo-notifications adds the entitlement itself. */
+function withIPhone(config: any): any {
+  return configPlugins().withEntitlementsPlist(config, (mod: any) => {
+    if (!mod.ios?.bundleIdentifier) stop("set ios.bundleIdentifier in app.json, for example \"com.mycompany.shop\".");
+    return mod;
+  });
+}
+
+function withAndroid(config: any, options: withBaclet.Options): any {
   const { withAppBuildGradle, withDangerousMod, withProjectBuildGradle } = configPlugins();
   const groovy = (edit: (gradle: string) => string) => (mod: any) => {
     if (mod.modResults.language !== "groovy") stop("it can only change build.gradle files, not build.gradle.kts.");
