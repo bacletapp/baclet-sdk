@@ -8,6 +8,7 @@ import type {
   BacletUser,
   GoogleSignInOptions,
   OAuthProvider,
+  ProfileInput,
   OAuthSignInOptions,
 } from "../index.js";
 
@@ -79,6 +80,21 @@ export function sendPhoneCode(auth: Auth, phone: string): Promise<void> {
 
 export function signInWithPhone(auth: Auth, phone: string, code: string): Promise<BacletSession> {
   return auth.signInWithPhone(phone, code);
+}
+
+/** Changes the signed-in person's name or picture. */
+export function updateProfile(auth: Auth, input: ProfileInput): Promise<BacletUser> {
+  return auth.updateProfile(input);
+}
+
+/** Changes the password. The person's other devices are signed out. */
+export function changePassword(auth: Auth, currentPassword: string, newPassword: string): Promise<void> {
+  return auth.changePassword(currentPassword, newPassword);
+}
+
+/** Deletes the signed-in person's account. Remove their rows and files first, because those stay. */
+export function deleteAccount(auth: Auth, password?: string): Promise<void> {
+  return auth.deleteAccount(password);
 }
 
 export function signOut(auth: Auth): Promise<void> {

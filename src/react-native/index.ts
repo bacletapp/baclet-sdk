@@ -1,7 +1,7 @@
 import { initializeBaclet as initialize } from "../index.js";
 import type { BacletClient, BacletClientOptions, BacletConfig, StorageLike } from "../index.js";
 import { projectIDFromPublishableKey } from "../index.js";
-import type { BacletPlatform, EventStream, OwnBytes } from "../platform.js";
+import { readEvents, type BacletPlatform, type EventStream, type OwnBytes } from "../platform.js";
 
 /** AsyncStorage from `@react-native-async-storage/async-storage`, or anything shaped like it. */
 export interface AsyncStorageLike {
@@ -81,16 +81,15 @@ function createSavedStorage(storage: AsyncStorageLike, projectID: string): { sto
 
 /** The server sends something at least every 30 seconds, so a longer silence is a dead connection. */
 const SILENCE_MS = 45_000;
-/** React Native keeps everything a request received, so a long stream is started again. */
+/** React Native keeps everything a request received, so a long stream is started again. What the app has is not sent twice. */
 const MAX_LENGTH = 2_000_000;
 
 /** Server-sent events over XMLHttpRequest, because React Native has no EventSource. */
-export function openStream(url: string, headers: Record<string, string>): EventStream {
+export function openStream(url: string, headers: Record<string, string>, body?: string): EventStream {
   const handlers = new Map<string, (event: { data: string }) => void>();
   const request = new XMLHttpRequest();
   let closed = false;
   let read = 0;
-  let buffer = "";
   let silence: ReturnType<typeof setTimeout> | undefined;
 
   const stream: EventStream = {
@@ -105,6 +104,9 @@ export function openStream(url: string, headers: Record<string, string>): EventS
       request.abort();
     },
   };
+  const parse = readEvents((name, data) => {
+    if (!closed) handlers.get(name)?.({ data });
+  });
   const fail = () => {
     if (closed) return;
     stream.close();
@@ -119,23 +121,14 @@ export function openStream(url: string, headers: Record<string, string>): EventS
     const text = request.responseText;
     if (text.length === read) return;
     listen();
-    buffer += text.slice(read);
+    const fresh = text.slice(read);
     read = text.length;
-    const messages = buffer.split("\n\n");
-    buffer = messages.pop() ?? "";
-    for (const message of messages) {
-      let name = "message";
-      const data: string[] = [];
-      for (const line of message.split("\n")) {
-        if (line.startsWith("event:")) name = line.slice(6).trim();
-        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-      }
-      if (data.length && !closed) handlers.get(name)?.({ data: data.join("\n") });
-    }
+    stream.onactivity?.();
+    parse(fresh);
     if (read > MAX_LENGTH) fail();
   };
 
-  request.open("GET", url);
+  request.open(body === undefined ? "GET" : "POST", url);
   for (const [name, value] of Object.entries({ ...headers, Accept: "text/event-stream", "Cache-Control": "no-cache" })) {
     request.setRequestHeader(name, value);
   }
@@ -150,6 +143,6 @@ export function openStream(url: string, headers: Record<string, string>): EventS
   };
   request.onerror = fail;
   listen();
-  request.send();
+  request.send(body);
   return stream;
 }

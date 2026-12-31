@@ -1,4 +1,5 @@
-import { base64URL, decodeQuery, encodeQuery, isReactNative, sha256, type BacletPlatform, type OwnBytes } from "./platform.js";
+import { openFetchStream } from "./realtime/live.js";
+import { base64URL, decodeQuery, encodeQuery, isReactNative, sha256, type BacletPlatform, type EventStream, type OwnBytes } from "./platform.js";
 
 export type { BacletPlatform, EventStream } from "./platform.js";
 
@@ -18,6 +19,8 @@ export interface BacletUser {
   email_verified_at?: string;
   phone_verified_at?: string;
   status: string;
+  /** `admin` for the people who run the app. You choose them in the dashboard. */
+  role?: "admin";
   prefs: string;
   last_active_at?: string;
   created_at: string;
@@ -83,7 +86,17 @@ export interface ModelField {
     field?: string;
     onDelete?: "cascade" | "restrict" | "set null";
   };
+  /** Who sets the field. `server`: only your server and admins. `create`: people, once, when they add the row. */
+  writes?: Writes;
+  /** Apps never get the field. Your server and admins do. */
+  hidden?: boolean;
 }
+
+/**
+ * Who may write. `people`: as the access rule says. `create`: people can add, and only your server and
+ * admins can change it later. `server`: only your server and admins.
+ */
+export type Writes = "people" | "create" | "server";
 
 export interface ModelDefinition<
   TName extends string = string,
@@ -93,6 +106,8 @@ export interface ModelDefinition<
   fields: TFields;
   /** Who can reach the rows from an app. New tables are `private`. */
   access?: TableAccess;
+  /** Narrows who adds and changes rows. Left out, a table keeps what it has. */
+  writes?: Writes;
   /** With `access: "participants"`: the field that points at the row whose participants decide. */
   participantsFrom?: Extract<keyof TFields, string>;
 }
@@ -250,6 +265,12 @@ export interface BacletStorage {
   move(input: StorageMutationInput): Promise<StorageObject>;
 }
 
+export interface ProfileInput {
+  displayName?: string;
+  /** Pass null to remove it. */
+  avatarURL?: string | null;
+}
+
 export interface BacletAuth {
   capabilities(): Promise<AuthCapabilities>;
   signUp(input: SignUpInput): Promise<BacletSession>;
@@ -270,6 +291,9 @@ export interface BacletAuth {
   refreshSession(refreshToken?: string): Promise<BacletSession>;
   getUser(): Promise<BacletUser | null>;
   getUserByToken(accessToken: string): Promise<BacletUser>;
+  updateProfile(input: ProfileInput): Promise<BacletUser>;
+  changePassword(currentPassword: string, newPassword: string): Promise<void>;
+  deleteAccount(password?: string): Promise<void>;
   signOut(): Promise<void>;
   signOutWithTokens(accessToken: string, refreshToken?: string): Promise<{ message: string }>;
   onAuthStateChanged(listener: AuthStateListener): () => void;
@@ -434,6 +458,8 @@ export class BacletClient {
   readonly secretKey?: string;
   readonly projectID: string;
   readonly platform?: BacletPlatform;
+  /** Opens a stream of server events. */
+  readonly openStream: (url: string, headers: Record<string, string>, body?: string) => EventStream;
 
   private readonly tokenStorage: StorageLike;
   private readonly fetchImpl: typeof fetch;
@@ -467,6 +493,7 @@ export class BacletClient {
     if (typeof this.fetchImpl !== "function") {
       throw new BacletError("This runtime does not provide fetch; pass options.fetch.", 500);
     }
+    this.openStream = openFetchStream(this.fetchImpl);
     this.autoRefresh = options.autoRefresh ?? true;
     this.tokensKey = `baclet:${this.projectID}:tokens`;
     this.userKey = `baclet:${this.projectID}:user`;
@@ -507,6 +534,9 @@ export class BacletClient {
       signOut: () => this.signOut(),
       signOutWithTokens: (accessToken: string, refreshToken?: string) => this.signOutWithTokens(accessToken, refreshToken),
       getUserByToken: (accessToken: string) => this.getUserByToken(accessToken),
+      updateProfile: (input: ProfileInput) => this.updateProfile(input),
+      changePassword: (currentPassword: string, newPassword: string) => this.changePassword(currentPassword, newPassword),
+      deleteAccount: (password?: string) => this.deleteAccount(password),
       onAuthStateChanged: (listener: AuthStateListener) => this.onAuthStateChanged(listener),
     };
   }
@@ -919,6 +949,36 @@ export class BacletClient {
     } finally {
       this.clearSession();
     }
+  }
+
+  /** Changes the signed-in person's name or picture. */
+  async updateProfile(input: ProfileInput): Promise<BacletUser> {
+    const body: Record<string, string> = {};
+    if (input.displayName !== undefined) body.display_name = input.displayName;
+    if (input.avatarURL !== undefined) body.avatar_url = input.avatarURL ?? "";
+    const { user } = await this.storageRequest<{ user: BacletUser }>(this.authPath("/me"), { method: "PATCH", body });
+    const tokens = this.readTokens();
+    this.tokenStorage.setItem(this.userKey, JSON.stringify(user));
+    if (tokens) this.emit({ user, tokens });
+    return user;
+  }
+
+  /** Changes the signed-in person's password. Their other devices are signed out. */
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    await this.storageRequest<MessageResponse>(this.authPath("/change-password"), {
+      method: "POST",
+      body: { current_password: currentPassword, new_password: newPassword },
+    });
+  }
+
+  /**
+   * Deletes the signed-in person's account and signs them out. App stores ask for a way to do this in
+   * the app. Pass the password if the account has one. Rows and files stay, so remove what is theirs first.
+   */
+  async deleteAccount(password?: string): Promise<void> {
+    await this.storageRequest<MessageResponse>(this.authPath("/delete-account"), { method: "POST", body: password === undefined ? {} : { password } });
+    this.save("push_token", null);
+    this.clearSession();
   }
 
   /** Stops this person's notifications on this phone, while the session still allows it. */

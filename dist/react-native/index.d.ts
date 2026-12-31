@@ -1,5 +1,5 @@
 import type { BacletClient, BacletConfig } from "../index.js";
-import type { EventStream, OwnBytes } from "../platform.js";
+import { type EventStream, type OwnBytes } from "../platform.js";
 /** AsyncStorage from `@react-native-async-storage/async-storage`, or anything shaped like it. */
 export interface AsyncStorageLike {
     getItem(key: string): Promise<string | null>;
@@ -30,4 +30,4 @@ export interface ReactNativeConfig extends Omit<BacletConfig, "secretKey"> {
  */
 export declare function initializeBaclet(config: ReactNativeConfig, name?: string): BacletClient;
 /** Server-sent events over XMLHttpRequest, because React Native has no EventSource. */
-export declare function openStream(url: string, headers: Record<string, string>): EventStream;
+export declare function openStream(url: string, headers: Record<string, string>, body?: string): EventStream;

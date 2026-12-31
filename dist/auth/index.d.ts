@@ -1,4 +1,4 @@
-import type { AuthCapabilities, AuthStateListener, BacletAuth, BacletClient, BacletSession, BacletUser, GoogleSignInOptions, OAuthProvider, OAuthSignInOptions } from "../index.js";
+import type { AuthCapabilities, AuthStateListener, BacletAuth, BacletClient, BacletSession, BacletUser, GoogleSignInOptions, OAuthProvider, ProfileInput, OAuthSignInOptions } from "../index.js";
 export type Auth = BacletAuth;
 export declare function getAuth(client?: BacletClient): Auth;
 export declare function signInWithEmailAndPassword(auth: Auth, email: string, password: string): Promise<BacletSession>;
@@ -12,6 +12,12 @@ export declare function getAuthorizationURL(auth: Auth, provider: OAuthProvider,
 export declare function handleOAuthRedirect(auth: Auth, url?: string): Promise<BacletSession | null>;
 export declare function sendPhoneCode(auth: Auth, phone: string): Promise<void>;
 export declare function signInWithPhone(auth: Auth, phone: string, code: string): Promise<BacletSession>;
+/** Changes the signed-in person's name or picture. */
+export declare function updateProfile(auth: Auth, input: ProfileInput): Promise<BacletUser>;
+/** Changes the password. The person's other devices are signed out. */
+export declare function changePassword(auth: Auth, currentPassword: string, newPassword: string): Promise<void>;
+/** Deletes the signed-in person's account. Remove their rows and files first, because those stay. */
+export declare function deleteAccount(auth: Auth, password?: string): Promise<void>;
 export declare function signOut(auth: Auth): Promise<void>;
 export declare function onAuthStateChanged(auth: Auth, listener: AuthStateListener): () => void;
 export declare function capabilities(auth: Auth): Promise<AuthCapabilities>;

@@ -1,7 +1,7 @@
 import { BacletError, getBaclet } from "../index.js";
 import type { BacletClient } from "../index.js";
 import { encodeQuery } from "../platform.js";
-import { subscribeSnapshot } from "../realtime/index.js";
+import { follow } from "../realtime/live.js";
 import {
   enableDatabasePersistence as enableCachePersistence,
   enqueuePendingWrite,
@@ -694,18 +694,38 @@ export async function runTransaction(
   throw new BacletError("Transaction failed after too many conflicts.", 409);
 }
 
-interface RowChanges {
-  set: RecordValue[];
-  at: number[];
-  remove: string[];
-}
-
-/** Puts changed rows at their new positions. The others keep their order. */
-function applyChanges(rows: RecordValue[], changes: RowChanges): RecordValue[] {
-  const gone = new Set([...changes.remove, ...changes.set.map((row) => String(row.key))]);
-  const next = rows.filter((row) => !gone.has(String(row.key)));
-  changes.set.forEach((row, index) => next.splice(changes.at[index], 0, row));
-  return next;
+/** Hands over values one after another, and none twice. */
+function inOrder<T>(show: (value: T) => void, onError?: (error: unknown) => void) {
+  let closed = false;
+  let last = "";
+  let complaint = "";
+  let queue: Promise<void> = Promise.resolve();
+  const add = (load: () => T | Promise<T>): Promise<void> => {
+    queue = queue.then(async () => {
+      if (closed) return;
+      try {
+        const value = await load();
+        if (closed) return;
+        complaint = "";
+        const text = JSON.stringify(value);
+        if (text === last) return;
+        last = text;
+        show(value);
+      } catch (error) {
+        fail(error);
+      }
+    });
+    return queue;
+  };
+  // The same trouble again and again is told once.
+  const fail = (error: unknown) => {
+    const text = String(error);
+    if (closed || text === complaint) return;
+    complaint = text;
+    last = "";
+    onError?.(error);
+  };
+  return { add, fail, stop: () => { closed = true; } };
 }
 
 /**
@@ -752,22 +772,16 @@ export function onPresence(
   if (!key) throw new BacletError("onPresence() requires a keyed reference.", 400);
   const base = `/v1/projects/${client.projectID}/presence`;
 
-  const unsubscribe = subscribeSnapshot<PresencePerson[]>({
-    apiUrl: client.apiUrl,
-    projectID: client.projectID,
-    publishableKey: client.publishableKey,
-    path: reference.path,
-    openStream: client.platform?.openStream,
-    endpoint: "presence/events",
-    event: "presence",
-    getToken: async () => (await client.getSession())?.tokens.access_token ?? null,
-    fetchSnapshot: async () => {
-      return (await client.dataRequest<{ people: PresencePerson[] }>(`${base}?${encodeQuery({ path: reference.path })}`)).people;
-    },
-    onSnapshot: callback,
-    onError,
-    pollOnly: Boolean(client.secretKey),
+  const people = inOrder(callback, onError);
+  const unfollow = follow(client, { kind: "presence", path: reference.path }, {
+    onData: (data) => void people.add(() => data as unknown as PresencePerson[]),
+    onError: people.fail,
+    poll: () => people.add(async () => (await client.dataRequest<{ people: PresencePerson[] }>(`${base}?${encodeQuery({ path: reference.path })}`)).people),
   });
+  const unsubscribe = () => {
+    people.stop();
+    unfollow();
+  };
 
   let sentAt = 0;
   let idle: ReturnType<typeof setTimeout> | null = null;
@@ -819,46 +833,33 @@ export function onValue(
 
   const fetchSnapshot = async () => (await get(normalized)).val();
 
-  // The rows as last streamed. A message with only the changed rows builds on them.
-  let streamed: RecordValue[] = [];
-
-  const unsubscribe = subscribeSnapshot({
-    apiUrl: database.client.apiUrl,
-    projectID: database.client.projectID,
-    publishableKey: database.client.publishableKey,
-    path: reference.path,
-    params,
-    openStream: database.client.platform?.openStream,
-    parse: (message) => {
-      flushIfPending(database.client);
-      const records = message as RecordValue[];
-      streamed = records;
-      if (rowKey) return records[0] ?? null;
-      // The stream carries one page. A bigger table is read in full instead.
-      if (!params.limit && records.length >= PAGE_SIZE) return fetchSnapshot();
-      return snapshotFromRecords(records).val();
+  const { client } = database;
+  const values = inOrder<unknown>((value) => {
+    if (client.dataScope !== scope) {
+      // The user changed, so these rows must not reach the previous user's cache or listeners.
+      callback(makeSnapshot(value, rowKey || null));
+      return;
+    }
+    setCachedSnapshot(key, value);
+    emit(key, value, false);
+  }, onError);
+  const unfollow = follow(client, { kind: "rows", path: reference.path, params }, {
+    onData: (rows) => {
+      flushIfPending(client);
+      void values.add(() => {
+        if (rowKey) return rows[0] ?? null;
+        // The stream carries one page. A bigger table is read in full instead.
+        if (!params.limit && rows.length >= PAGE_SIZE) return fetchSnapshot();
+        return snapshotFromRecords(rows).val();
+      });
     },
-    parseChanges: (message) => {
-      streamed = applyChanges(streamed, message as RowChanges);
-      return rowKey ? (streamed[0] ?? null) : snapshotFromRecords(streamed).val();
-    },
-    getToken: async () => {
-      const session = await database.client.getSession();
-      return session?.tokens.access_token ?? null;
-    },
-    fetchSnapshot,
-    onSnapshot: (value) => {
-      if (database.client.dataScope !== scope) {
-        // The user changed, so these rows must not reach the previous user's cache or listeners.
-        callback(makeSnapshot(value, rowKey || null));
-        return;
-      }
-      setCachedSnapshot(key, value);
-      emit(key, value, false);
-    },
-    onError,
-    pollOnly: Boolean(database.client.secretKey),
+    onError: values.fail,
+    poll: () => values.add(fetchSnapshot),
   });
+  const unsubscribe = () => {
+    values.stop();
+    unfollow();
+  };
 
   return () => {
     const others = listeners.get(key);

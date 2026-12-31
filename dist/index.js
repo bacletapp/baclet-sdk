@@ -1,3 +1,4 @@
+import { openFetchStream } from "./realtime/live.js";
 import { base64URL, decodeQuery, encodeQuery, isReactNative, sha256 } from "./platform.js";
 const bacletApps = new Map();
 const SESSION_REFRESH_SKEW_MS = 60_000;
@@ -141,6 +142,8 @@ export class BacletClient {
     secretKey;
     projectID;
     platform;
+    /** Opens a stream of server events. */
+    openStream;
     tokenStorage;
     fetchImpl;
     autoRefresh;
@@ -172,6 +175,7 @@ export class BacletClient {
         if (typeof this.fetchImpl !== "function") {
             throw new BacletError("This runtime does not provide fetch; pass options.fetch.", 500);
         }
+        this.openStream = openFetchStream(this.fetchImpl);
         this.autoRefresh = options.autoRefresh ?? true;
         this.tokensKey = `baclet:${this.projectID}:tokens`;
         this.userKey = `baclet:${this.projectID}:user`;
@@ -209,6 +213,9 @@ export class BacletClient {
             signOut: () => this.signOut(),
             signOutWithTokens: (accessToken, refreshToken) => this.signOutWithTokens(accessToken, refreshToken),
             getUserByToken: (accessToken) => this.getUserByToken(accessToken),
+            updateProfile: (input) => this.updateProfile(input),
+            changePassword: (currentPassword, newPassword) => this.changePassword(currentPassword, newPassword),
+            deleteAccount: (password) => this.deleteAccount(password),
             onAuthStateChanged: (listener) => this.onAuthStateChanged(listener),
         };
     }
@@ -623,6 +630,36 @@ export class BacletClient {
         finally {
             this.clearSession();
         }
+    }
+    /** Changes the signed-in person's name or picture. */
+    async updateProfile(input) {
+        const body = {};
+        if (input.displayName !== undefined)
+            body.display_name = input.displayName;
+        if (input.avatarURL !== undefined)
+            body.avatar_url = input.avatarURL ?? "";
+        const { user } = await this.storageRequest(this.authPath("/me"), { method: "PATCH", body });
+        const tokens = this.readTokens();
+        this.tokenStorage.setItem(this.userKey, JSON.stringify(user));
+        if (tokens)
+            this.emit({ user, tokens });
+        return user;
+    }
+    /** Changes the signed-in person's password. Their other devices are signed out. */
+    async changePassword(currentPassword, newPassword) {
+        await this.storageRequest(this.authPath("/change-password"), {
+            method: "POST",
+            body: { current_password: currentPassword, new_password: newPassword },
+        });
+    }
+    /**
+     * Deletes the signed-in person's account and signs them out. App stores ask for a way to do this in
+     * the app. Pass the password if the account has one. Rows and files stay, so remove what is theirs first.
+     */
+    async deleteAccount(password) {
+        await this.storageRequest(this.authPath("/delete-account"), { method: "POST", body: password === undefined ? {} : { password } });
+        this.save("push_token", null);
+        this.clearSession();
     }
     /** Stops this person's notifications on this phone, while the session still allows it. */
     async forgetPhone() {

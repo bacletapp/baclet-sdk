@@ -14,7 +14,7 @@ class FakeXHR {
   constructor() { FakeXHR.all.push(this); }
   open(method, url) { this.url = url; }
   setRequestHeader(name, value) { this.headers[name] = value; }
-  send() { this.incremental = Boolean(this.onprogress && this.onreadystatechange); }
+  send(body) { this.sent = body; this.incremental = Boolean(this.onprogress && this.onreadystatechange); }
   abort() { this.aborted = true; }
   receive(text) { this.status = 200; this.readyState = 3; this.responseText += text; this.onreadystatechange(); this.onprogress(); }
   end(status = 200) { this.status = status; this.readyState = 4; this.onreadystatechange(); }
@@ -111,28 +111,33 @@ test("closing the sign-in page is reported as cancelled", async () => {
 test("live rows arrive over one request, with the keys in headers", async () => {
   FakeXHR.all.length = 0;
   const storage = phone();
-  const client = start({ storage, answer: () => json(session("live")) });
+  const client = start({ storage, answer: () => json(session("tok-1")) });
   await getAuth(client).signIn({ email: "a", password: "b" });
   const seen = [];
   const stop = onValue(query(ref(getDatabase(client), "messages"), where("chatId", "==", "c 1"), limitToFirst(2)), (snapshot) => seen.push(snapshot.list().map((row) => row.key).join("")));
-  await settle();
+  await settle(60);
   const [request] = FakeXHR.all;
   assert.ok(request.incremental);
-  assert.equal(request.headers.Authorization, "Bearer live");
+  assert.equal(request.headers.Authorization, "Bearer tok-1");
   assert.equal(request.headers["X-Baclet-Publishable-Key"], publishableKey);
-  assert.ok(!request.url.includes("live") && !request.url.includes(publishableKey));
-  assert.ok(request.url.includes(`where=${encodeURIComponent('[["chatId","==","c 1"]]')}`));
+  assert.ok(!request.url.includes("tok-1") && !request.url.includes(publishableKey));
+  const asked = JSON.parse(request.sent);
+  assert.equal(asked.follow[0].where, '[["chatId","==","c 1"]]');
+  assert.equal(asked.follow[0].limit, 2);
+  const id = JSON.stringify(asked.follow[0].id);
   // A message can arrive in pieces.
-  request.receive('event: snapshot\ndata: [{"key":"a"}');
+  request.receive(`event: rows\ndata: {"id":${id},"hash":"1","rows":[{"key":"a"}`);
   await settle();
   assert.deepEqual(seen, []);
-  request.receive(',{"key":"b"}]\n\n: ping\n\nevent: changes\ndata: {"set":[{"key":"c"}],"at":[0],"remove":["b"]}\n\n');
+  request.receive(`,{"key":"b"}]}\n\n: ping\n\nevent: changes\ndata: {"id":${id},"hash":"2","changes":{"set":[{"key":"c"}],"at":[0],"remove":["b"]}}\n\n`);
   await settle();
   assert.deepEqual(seen, ["ab", "ca"]);
   request.end();
   await settle(1100);
   assert.equal(FakeXHR.all.length, 2, "it connects again");
+  assert.equal(JSON.parse(FakeXHR.all[1].sent).follow[0].have, "2");
   stop();
+  await settle(400);
   assert.ok(FakeXHR.all[1].aborted);
 });
 

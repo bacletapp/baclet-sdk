@@ -185,6 +185,18 @@ await resetPassword(auth, tokenFromEmail, "a-new-strong-password");
 | `forgotPassword(auth, email)` | `{ message }` |
 | `resetPassword(auth, token, password)` | `{ message }` |
 
+### Profile, password and deleting the account
+
+```ts
+import { changePassword, deleteAccount, updateProfile } from "@baclet/sdk/auth";
+
+await updateProfile(auth, { displayName: "Ada L.", avatarURL: photo });
+await changePassword(auth, current, next); // signs out their other devices
+await deleteAccount(auth, password); // app stores ask for this; delete their rows and files first
+```
+
+`user.role` is `"admin"` for the people that you made admin in the dashboard, under Auth → Users. They read and change every row of tables that have a rule, and every file.
+
 ### Google, Apple and other providers
 
 Works with `google`, `apple`, `facebook`, `github`, `microsoft`, `twitter`, `yahoo` and `oidc`. Turn the provider on in the dashboard first, and add your address to Allowed redirect URLs.
@@ -269,7 +281,29 @@ Filter by any field with `where("category", "==", "shoes")` and sort by another 
 
 To sort newest first, use `orderByChild("createdAt", "desc")`. `limitToFirst(20)` returns at most 20 rows. `limitToLast` is the older name for the same limit. `get()` on a missing row returns a snapshot whose `exists()` is `false`, and `set()` changes only the fields you pass when the row exists.
 
-Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It sends waiting writes in order when the connection returns, and lists show them at once with `snapshot.hasPendingWrites` set to `true`. Use `onWriteRejected(db, (write) => ...)` to hear when the server refuses one; it is kept until you call `write.retry()` or `write.discard()`. `countPendingWrites(db)` says how many still wait. `onValue()` uses the server-sent event stream when available and falls back to polling otherwise.
+Call `enableDatabasePersistence()` to cache snapshots and queue writes while offline. It sends waiting writes in order when the connection returns, and lists show them at once with `snapshot.hasPendingWrites` set to `true`. Use `onWriteRejected(db, (write) => ...)` to hear when the server refuses one; it is kept until you call `write.retry()` or `write.discard()`. `countPendingWrites(db)` says how many still wait. Everything that an app follows with `onValue()` and `onPresence()` shares one connection, so follow as many lists as a screen needs. While there is no connection, the SDK asks every few seconds.
+
+### Let only your server write
+
+People can change an app on their own device, so it must not decide what an order costs or who is an admin. Say who writes with `writes`, on a table or on one field. `hidden` keeps a field from apps.
+
+```ts
+export const Order = defineModel({
+  name: "orders",
+  access: "private",
+  fields: {
+    items: { type: "json", required: true },
+    couponCode: { type: "string", writes: "create" }, // once, when the row is added
+    status: { type: "string", default: "new", writes: "server" }, // only your server and admins
+    total: { type: "integer", writes: "server" },
+    supplierCost: { type: "integer", writes: "server", hidden: true }, // apps never get it
+  },
+});
+
+export const Product = defineModel({ name: "products", access: "public_read", writes: "server", fields: { name: { type: "string", required: true } } });
+```
+
+An app that writes a protected field gets a `403` that names it. Set these fields with the secret key, or in a function that your app calls.
 
 ### JSON columns
 

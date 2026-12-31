@@ -445,30 +445,23 @@ test("a failed secret key write throws instead of being queued", async () => {
   await assert.rejects(() => update(ref(getDatabase(client), "orders/1"), { status: "paid" }), /offline/);
 });
 
-test("onValue with a secret key polls and does not share its rows with user clients", async () => {
-  const originalEventSource = globalThis.EventSource;
-  globalThis.EventSource = class { constructor() { throw new Error("must not stream"); } };
-  try {
-    const admin = new BacletClient({
-      apiUrl, publishableKey, secretKey, storage: createStorage(),
-      fetch: async () => jsonResponse({ records: [{ key: "1", card: "private" }] }),
-    });
-    await new Promise((resolve, reject) => {
-      const stop = onValue(ref(getDatabase(admin), "payments"), () => { setTimeout(() => { stop(); resolve(); }); }, reject);
-    });
-    const seen = [];
-    globalThis.EventSource = undefined;
-    const userClient = new BacletClient({
-      apiUrl, publishableKey, storage: createStorage(),
-      fetch: async () => jsonResponse({ detail: "locked" }, 403),
-    });
-    const stop = onValue(ref(getDatabase(userClient), "payments"), (snapshot) => seen.push(snapshot.val()), () => {});
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    stop();
-    assert.deepEqual(seen, []);
-  } finally {
-    globalThis.EventSource = originalEventSource;
-  }
+test("onValue with a secret key does not share its rows with user clients", async () => {
+  const admin = new BacletClient({
+    apiUrl, publishableKey, secretKey, storage: createStorage(),
+    fetch: async () => jsonResponse({ records: [{ key: "1", card: "private" }] }),
+  });
+  await new Promise((resolve, reject) => {
+    const stop = onValue(ref(getDatabase(admin), "payments"), () => { setTimeout(() => { stop(); resolve(); }); }, reject);
+  });
+  const seen = [];
+  const userClient = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: async () => jsonResponse({ detail: "locked" }, 403),
+  });
+  const stop = onValue(ref(getDatabase(userClient), "payments"), (snapshot) => seen.push(snapshot.val()), () => {});
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  stop();
+  assert.deepEqual(seen, []);
 });
 
 test("a secret key is refused in a browser", () => {
@@ -668,34 +661,134 @@ test("get reads every page and treats a missing row as empty", async () => {
   assert.equal(missing.exists(), false);
 });
 
-test("onValue has one shape, and streams again after its token expires", async () => {
+/** A server that speaks to every shared connection. Other requests go to `answer`. */
+function fakeStreams(answer = async () => jsonResponse({ records: [] })) {
   const sources = [];
-  const original = globalThis.EventSource;
-  globalThis.EventSource = class {
-    constructor(url) { this.url = url; this.handlers = {}; sources.push(this); }
-    addEventListener(name, handler) { this.handlers[name] = handler; }
-    close() { this.closed = true; }
-    send(records) { this.handlers.snapshot({ data: JSON.stringify(records) }); }
+  const fetch = async (url, init) => {
+    if (!String(url).endsWith("/live")) return answer(url, init);
+    if (fetch.down) throw new TypeError("offline");
+    const source = { ...JSON.parse(init.body), headers: init.headers, closed: false };
+    init.signal.addEventListener("abort", () => { source.closed = true; });
+    const body = new ReadableStream({ start(controller) { source.controller = controller; } });
+    source.write = (text) => source.controller.enqueue(new TextEncoder().encode(text));
+    source.send = (name, message, id = source.follow[0].id) => source.write(`event: ${name}\ndata: ${JSON.stringify({ id, ...message })}\n\n`);
+    source.rows = (rows, hash = "h", id) => source.send("rows", { rows, hash }, id);
+    source.end = () => source.controller.close();
+    sources.push(source);
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
   };
-  try {
-    const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch: async () => jsonResponse({ records: [] }) });
-    const seen = [];
-    const stop = onValue(ref(getDatabase(client), "stream_items"), (snapshot) => seen.push(snapshot.val()));
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    sources[0].send([{ key: "a", n: 1 }]);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.deepEqual(seen.at(-1), { a: { key: "a", n: 1 } });
-    sources[0].onerror();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    assert.equal(sources.length, 2);
-    sources[1].send([{ key: "a", n: 2 }]);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(seen.at(-1).a.n, 2);
-    stop();
-    assert.ok(sources[1].closed);
-  } finally {
-    globalThis.EventSource = original;
-  }
+  return { sources, fetch };
+}
+const opened = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+test("onValue has one shape, and streams again after its token expires", async () => {
+  const { sources, fetch } = fakeStreams();
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch });
+  const seen = [];
+  const stop = onValue(ref(getDatabase(client), "stream_items"), (snapshot) => seen.push(snapshot.val()));
+  await opened();
+  sources[0].rows([{ key: "a", n: 1 }], "one");
+  await settle();
+  assert.deepEqual(seen.at(-1), { a: { key: "a", n: 1 } });
+  sources[0].end();
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(sources.length, 2);
+  assert.equal(sources[1].follow[0].have, "one", "it says what it has");
+  assert.equal(sources[1].connection, sources[0].connection);
+  sources[1].send("same", {});
+  await settle();
+  const before = seen.length;
+  sources[1].send("changes", { hash: "two", changes: { set: [{ key: "a", n: 2 }], at: [0], remove: [] } });
+  await settle();
+  assert.equal(seen.at(-1).a.n, 2);
+  assert.equal(seen.length, before + 1, "what was there already is not shown again");
+  stop();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.ok(sources[1].closed);
+});
+
+test("everything an app follows shares one connection", async () => {
+  clearDatabaseCache();
+  const { sources, fetch } = fakeStreams();
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch });
+  const database = getDatabase(client);
+  const seen = {};
+  const stops = [];
+  const watch = (name, target) => stops.push(onValue(target, (snapshot) => { seen[name] = snapshot.list().map((row) => row.key).join(""); }));
+  for (let i = 0; i < 20; i += 1) watch(`q${i}`, query(ref(database, "shared"), limitToFirst(i + 1)));
+  watch("twin", query(ref(database, "shared"), limitToFirst(1)));
+  const presence = onPresence(ref(database, "shared/a"), (people) => { seen.people = people.length; });
+  await opened();
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].follow.length, 21, "equal lists are followed once");
+  assert.ok(sources[0].follow.some((one) => one.kind === "presence"));
+  sources[0].follow.forEach((one) => (one.kind === "presence" ? sources[0].send("presence", { people: [{}, {}] }, one.id) : sources[0].rows([{ key: `n${one.limit}` }], `h${one.limit}`, one.id)));
+  await settle();
+  assert.equal(seen.q0, "n1");
+  assert.equal(seen.twin, "n1");
+  assert.equal(seen.q19, "n20");
+  assert.equal(seen.people, 2);
+
+  // One more list opens a new connection first, and only then lets go of the old one.
+  watch("late", ref(database, "late"));
+  await opened();
+  assert.equal(sources.length, 2);
+  assert.ok(!sources[0].closed);
+  assert.equal(sources[1].follow.find((one) => one.limit === 5).have, "h5");
+  sources[1].write(": ping\n\n");
+  await settle();
+  assert.ok(sources[0].closed);
+  sources[1].rows([{ key: "z" }], "z", sources[1].follow.at(-1).id);
+  await settle();
+  assert.equal(seen.late, "z");
+  // Somebody who joins later gets the rows at once.
+  watch("joined", ref(database, "late"));
+  await settle();
+  assert.equal(seen.joined, "z");
+  assert.equal(sources.length, 2);
+  for (const stop of stops) stop();
+  presence.stop();
+});
+
+test("a refused list says so once, and does not disturb the others", async () => {
+  clearDatabaseCache();
+  const { sources, fetch } = fakeStreams();
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch });
+  const errors = [];
+  let rows = 0;
+  const stop = onValue(ref(getDatabase(client), "locked_rows"), () => assert.fail("no rows"), (error) => errors.push(error));
+  const other = onValue(ref(getDatabase(client), "open_rows"), () => { rows += 1; });
+  await opened();
+  const [locked, open] = sources[0].follow;
+  for (let i = 0; i < 3; i += 1) sources[0].send("refused", { status: 403, detail: "No rule" }, locked.id);
+  sources[0].rows([], "h", open.id);
+  await settle();
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].status, 403);
+  assert.equal(rows, 1);
+  stop();
+  other();
+});
+
+test("another person signing in starts anew, without the last one's rows", async () => {
+  clearDatabaseCache();
+  const session = (id) => ({ user: { id, display_name: id }, tokens: { access_token: `t-${id}`, refresh_token: "r", expires_in: 900, token_type: "Bearer" } });
+  let next = "ada";
+  const { sources, fetch } = fakeStreams(async () => jsonResponse(session(next)));
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch });
+  await client.auth.signIn({ email: "a", password: "b" });
+  const stop = onValue(ref(getDatabase(client), "own_rows"), () => {});
+  await opened();
+  assert.equal(sources[0].headers.Authorization, "Bearer t-ada");
+  sources[0].rows([{ key: "1" }], "ada-rows");
+  await settle();
+  next = "eve";
+  await client.auth.signIn({ email: "e", password: "b" });
+  assert.ok(sources[0].closed, "nothing more of Ada's arrives");
+  await opened();
+  assert.equal(sources[1].headers.Authorization, "Bearer t-eve");
+  assert.equal(sources[1].follow[0].have, undefined);
+  stop();
 });
 
 test("functions: the client calls by name and the server verifies the signature", async () => {
@@ -724,16 +817,6 @@ test("functions: the client calls by name and the server verifies the signature"
   assert.deepEqual(sent, [`/v1/projects/${projectID}/functions/greet`, `Bearer ${secretKey}`, '{"data":{"name":"Ada"}}']);
 });
 
-function fakeStreams() {
-  const sources = [];
-  globalThis.EventSource = class {
-    constructor(url) { this.url = new URL(url); this.handlers = {}; sources.push(this); }
-    addEventListener(name, handler) { this.handlers[name] = handler; }
-    close() { this.closed = true; }
-    send(name, message) { this.handlers[name]({ data: JSON.stringify(message) }); }
-  };
-  return sources;
-}
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
 
 test("where filters and orderByChild sorts, together", async () => {
@@ -758,61 +841,47 @@ test("where filters and orderByChild sorts, together", async () => {
 
 test("onValue applies only the changed rows", async () => {
   clearDatabaseCache();
-  const original = globalThis.EventSource;
-  const sources = fakeStreams();
-  try {
-    const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch: async () => jsonResponse({ records: [] }) });
-    let rows;
-    const stop = onValue(query(ref(getDatabase(client), "chat_rows"), orderByChild("n", "desc"), limitToFirst(3)), (snapshot) => {
-      snapshot.list().reverse(); // must not disturb later changes
-      rows = snapshot.list().map((row) => row.key + row.body);
-    });
-    await settle();
-    assert.equal(sources[0].url.searchParams.get("changes"), "1");
-    sources[0].send("snapshot", [{ key: "c", body: 1 }, { key: "b", body: 1 }, { key: "a", body: 1 }]);
-    sources[0].send("changes", { set: [{ key: "d", body: 1 }], at: [0], remove: ["a"] });
-    await settle();
-    assert.deepEqual(rows, ["d1", "c1", "b1"]);
-    // An edited row that moves, a new one, and a removed one at once.
-    sources[0].send("changes", { set: [{ key: "b", body: 2 }, { key: "e", body: 1 }], at: [0, 2], remove: ["c"] });
-    await settle();
-    assert.deepEqual(rows, ["b2", "d1", "e1"]);
-    stop();
-  } finally {
-    globalThis.EventSource = original;
-  }
+  const { sources, fetch } = fakeStreams();
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch });
+  let rows;
+  const stop = onValue(query(ref(getDatabase(client), "chat_rows"), orderByChild("n", "desc"), limitToFirst(3)), (snapshot) => {
+    snapshot.list().reverse(); // must not disturb later changes
+    rows = snapshot.list().map((row) => row.key + row.body);
+  });
+  await opened();
+  sources[0].rows([{ key: "c", body: 1 }, { key: "b", body: 1 }, { key: "a", body: 1 }]);
+  sources[0].send("changes", { hash: "2", changes: { set: [{ key: "d", body: 1 }], at: [0], remove: ["a"] } });
+  await settle();
+  assert.deepEqual(rows, ["d1", "c1", "b1"]);
+  // An edited row that moves, a new one, and a removed one at once.
+  sources[0].send("changes", { hash: "3", changes: { set: [{ key: "b", body: 2 }, { key: "e", body: 1 }], at: [0, 2], remove: ["c"] } });
+  await settle();
+  assert.deepEqual(rows, ["b2", "d1", "e1"]);
+  stop();
 });
 
 test("onPresence shows people, sends typing sparingly and stops it by itself", async () => {
-  const original = globalThis.EventSource;
-  const sources = fakeStreams();
   const typing = [];
-  try {
-    const client = new BacletClient({
-      apiUrl, publishableKey, storage: createStorage(),
-      fetch: async (url, init) => { typing.push([new URL(String(url)).pathname, JSON.parse(init.body)]); return jsonResponse({ key: "x" }); },
-    });
-    const chat = ref(getDatabase(client), "chats/c1");
-    let people;
-    const presence = onPresence(chat, (next) => { people = next; });
-    await settle();
-    assert.equal(sources[0].url.pathname, `/v1/projects/${projectID}/presence/events`);
-    sources[0].send("presence", [{ userId: "u2", online: true, typing: false }]);
-    await settle();
-    assert.deepEqual(people, [{ userId: "u2", online: true, typing: false }]);
-    for (let i = 0; i < 20; i += 1) presence.setTyping(true);
-    presence.setTyping(false);
-    presence.setTyping(false);
-    await settle();
-    assert.deepEqual(typing.map(([, body]) => body.typing), [true, false]);
-    presence.stop();
-    assert.ok(sources[0].closed);
-    await markRead(chat);
-    assert.deepEqual(typing.at(-1), [`/v1/projects/${projectID}/database/rows/c1/read`, { path: "chats" }]);
-    assert.throws(() => onPresence(ref(getDatabase(client), "chats"), () => {}), /keyed/);
-  } finally {
-    globalThis.EventSource = original;
-  }
+  const { sources, fetch } = fakeStreams(async (url, init) => { typing.push([new URL(String(url)).pathname, JSON.parse(init.body)]); return jsonResponse({ key: "x" }); });
+  const client = new BacletClient({ apiUrl, publishableKey, storage: createStorage(), fetch });
+  const chat = ref(getDatabase(client), "chats/c1");
+  let people;
+  const presence = onPresence(chat, (next) => { people = next; });
+  await opened();
+  sources[0].send("presence", { people: [{ userId: "u2", online: true, typing: false }] });
+  await settle();
+  assert.deepEqual(people, [{ userId: "u2", online: true, typing: false }]);
+  for (let i = 0; i < 20; i += 1) presence.setTyping(true);
+  presence.setTyping(false);
+  presence.setTyping(false);
+  await settle();
+  assert.deepEqual(typing.map(([, body]) => body.typing), [true, false]);
+  presence.stop();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.ok(sources[0].closed);
+  await markRead(chat);
+  assert.deepEqual(typing.at(-1), [`/v1/projects/${projectID}/database/rows/c1/read`, { path: "chats" }]);
+  assert.throws(() => onPresence(ref(getDatabase(client), "chats"), () => {}), /keyed/);
 });
 
 test("rows written offline are created once the connection returns", async () => {
@@ -848,6 +917,7 @@ async function shop(rows, answer = () => null) {
     apiUrl, publishableKey, storage: createStorage(),
     fetch: signInFetch(user, (init, url) => {
       if (!server.online) throw new TypeError("offline");
+      if (String(url).endsWith("/live")) return jsonResponse({}, 404);
       const special = answer(init, url, server);
       if (special) return special;
       if ((init.method ?? "GET") === "GET") return jsonResponse({ records: server.rows });
@@ -1024,4 +1094,31 @@ test("offline changes survive a restart", async () => {
   assert.deepEqual(server.calls, [["PATCH", "/a", { name: "Pear" }]]);
   enableDatabasePersistence(null);
   clearDatabaseCache();
+});
+
+test("people manage their own account", async () => {
+  const calls = [];
+  const client = new BacletClient({
+    apiUrl, publishableKey, storage: createStorage(),
+    fetch: signInFetch(user, (init, url) => {
+      calls.push([init.method, new URL(String(url)).pathname.split("/").at(-1), init.body && JSON.parse(init.body)]);
+      return jsonResponse(init.method === "PATCH" ? { user: { ...user, display_name: "New" } } : { message: "ok" });
+    }),
+  });
+  await client.auth.signIn({ email: "a", password: "b" });
+  const names = [];
+  const stop = client.auth.onAuthStateChanged((session) => names.push(session?.user.display_name ?? null));
+  await settle();
+  assert.equal((await client.auth.updateProfile({ displayName: "New", avatarURL: null })).display_name, "New");
+  assert.equal((await client.auth.getUser()).display_name, "New");
+  await client.auth.changePassword("old", "new one");
+  await client.auth.deleteAccount("new one");
+  assert.equal(await client.auth.getSession(), null);
+  assert.deepEqual(names.slice(-2), ["New", null]);
+  assert.deepEqual(calls, [
+    ["PATCH", "me", { display_name: "New", avatar_url: "" }],
+    ["POST", "change-password", { current_password: "old", new_password: "new one" }],
+    ["POST", "delete-account", { password: "new one" }],
+  ]);
+  stop();
 });

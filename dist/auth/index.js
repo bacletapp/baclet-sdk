@@ -33,6 +33,18 @@ export function sendPhoneCode(auth, phone) {
 export function signInWithPhone(auth, phone, code) {
     return auth.signInWithPhone(phone, code);
 }
+/** Changes the signed-in person's name or picture. */
+export function updateProfile(auth, input) {
+    return auth.updateProfile(input);
+}
+/** Changes the password. The person's other devices are signed out. */
+export function changePassword(auth, currentPassword, newPassword) {
+    return auth.changePassword(currentPassword, newPassword);
+}
+/** Deletes the signed-in person's account. Remove their rows and files first, because those stay. */
+export function deleteAccount(auth, password) {
+    return auth.deleteAccount(password);
+}
 export function signOut(auth) {
     return auth.signOut();
 }

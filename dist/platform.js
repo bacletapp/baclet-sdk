@@ -1,3 +1,24 @@
+/** Cuts a stream of text into its events. Give it each piece as it arrives. */
+export function readEvents(handle) {
+    let buffer = "";
+    return (text) => {
+        buffer += text;
+        const messages = buffer.split("\n\n");
+        buffer = messages.pop() ?? "";
+        for (const message of messages) {
+            let name = "message";
+            const data = [];
+            for (const line of message.split("\n")) {
+                if (line.startsWith("event:"))
+                    name = line.slice(6).trim();
+                if (line.startsWith("data:"))
+                    data.push(line.slice(5).replace(/^ /, ""));
+            }
+            if (data.length)
+                handle(name, data.join("\n"));
+        }
+    };
+}
 export function isReactNative() {
     return typeof navigator !== "undefined" && navigator.product === "ReactNative";
 }

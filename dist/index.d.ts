@@ -1,4 +1,4 @@
-import { type BacletPlatform } from "./platform.js";
+import { type BacletPlatform, type EventStream } from "./platform.js";
 export type { BacletPlatform, EventStream } from "./platform.js";
 export interface BacletTokens {
     access_token: string;
@@ -15,6 +15,8 @@ export interface BacletUser {
     email_verified_at?: string;
     phone_verified_at?: string;
     status: string;
+    /** `admin` for the people who run the app. You choose them in the dashboard. */
+    role?: "admin";
     prefs: string;
     last_active_at?: string;
     created_at: string;
@@ -65,12 +67,23 @@ export interface ModelField {
         field?: string;
         onDelete?: "cascade" | "restrict" | "set null";
     };
+    /** Who sets the field. `server`: only your server and admins. `create`: people, once, when they add the row. */
+    writes?: Writes;
+    /** Apps never get the field. Your server and admins do. */
+    hidden?: boolean;
 }
+/**
+ * Who may write. `people`: as the access rule says. `create`: people can add, and only your server and
+ * admins can change it later. `server`: only your server and admins.
+ */
+export type Writes = "people" | "create" | "server";
 export interface ModelDefinition<TName extends string = string, TFields extends Record<string, ModelField> = Record<string, ModelField>> {
     name: TName;
     fields: TFields;
     /** Who can reach the rows from an app. New tables are `private`. */
     access?: TableAccess;
+    /** Narrows who adds and changes rows. Left out, a table keeps what it has. */
+    writes?: Writes;
     /** With `access: "participants"`: the field that points at the row whose participants decide. */
     participantsFrom?: Extract<keyof TFields, string>;
 }
@@ -185,6 +198,11 @@ export interface BacletStorage {
     copy(input: StorageMutationInput): Promise<StorageObject>;
     move(input: StorageMutationInput): Promise<StorageObject>;
 }
+export interface ProfileInput {
+    displayName?: string;
+    /** Pass null to remove it. */
+    avatarURL?: string | null;
+}
 export interface BacletAuth {
     capabilities(): Promise<AuthCapabilities>;
     signUp(input: SignUpInput): Promise<BacletSession>;
@@ -213,6 +231,9 @@ export interface BacletAuth {
     refreshSession(refreshToken?: string): Promise<BacletSession>;
     getUser(): Promise<BacletUser | null>;
     getUserByToken(accessToken: string): Promise<BacletUser>;
+    updateProfile(input: ProfileInput): Promise<BacletUser>;
+    changePassword(currentPassword: string, newPassword: string): Promise<void>;
+    deleteAccount(password?: string): Promise<void>;
     signOut(): Promise<void>;
     signOutWithTokens(accessToken: string, refreshToken?: string): Promise<{
         message: string;
@@ -234,6 +255,8 @@ export declare class BacletClient {
     readonly secretKey?: string;
     readonly projectID: string;
     readonly platform?: BacletPlatform;
+    /** Opens a stream of server events. */
+    readonly openStream: (url: string, headers: Record<string, string>, body?: string) => EventStream;
     private readonly tokenStorage;
     private readonly fetchImpl;
     private readonly autoRefresh;
@@ -284,6 +307,15 @@ export declare class BacletClient {
     getUserByToken(accessToken: string): Promise<BacletUser>;
     signOutWithTokens(accessToken: string, refreshToken?: string): Promise<MessageResponse>;
     signOut(): Promise<void>;
+    /** Changes the signed-in person's name or picture. */
+    updateProfile(input: ProfileInput): Promise<BacletUser>;
+    /** Changes the signed-in person's password. Their other devices are signed out. */
+    changePassword(currentPassword: string, newPassword: string): Promise<void>;
+    /**
+     * Deletes the signed-in person's account and signs them out. App stores ask for a way to do this in
+     * the app. Pass the password if the account has one. Rows and files stay, so remove what is theirs first.
+     */
+    deleteAccount(password?: string): Promise<void>;
     /** Stops this person's notifications on this phone, while the session still allows it. */
     private forgetPhone;
     /** Reads a small value that a part of the SDK keeps on this device. */
