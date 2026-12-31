@@ -429,6 +429,33 @@ const result = await enablePush(getPush(baclet), {
 if (!result.enabled) console.log(result.code, result.reason); // denied, signed_out or unsupported
 ```
 
+Always include this step when you build the app. Some phones, such as Tecno, Infinix and Xiaomi, stop apps to save battery, and then notifications do not show. Ask the person once to let the app run in the background, after `enablePush` returns `enabled: true`, and keep a "Notifications not arriving?" button in the app's settings:
+
+```ts
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { Alert, Linking, Platform } from "react-native";
+
+const openSettings = () => void Linking.openSettings();
+
+/** Asks once. Pass true when the person taps "Notifications not arriving?" in your settings. */
+export async function askToRunInBackground(again = false) {
+  if (Platform.OS !== "android") return;
+  if (!again && (await AsyncStorage.getItem("askedBackground"))) return;
+  await AsyncStorage.setItem("askedBackground", "yes");
+  Alert.alert(
+    "Get your notifications on time",
+    "Some phones stop apps to save battery. Open settings, choose Battery, and let this app run in the background.",
+    [{ text: "Not now", style: "cancel" }, { text: "Open settings", onPress: openSettings }],
+  );
+}
+```
+
+```ts
+if (result.enabled) await askToRunInBackground();
+```
+
+It opens the app's page in the phone's settings, because only the person can change this. Do not ask at every start, and do not add the `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` permission: Google Play restricts it.
+
 `signOut()` removes the phone before the session ends.
 
 Send from your server or a function, with the secret key. An app can never send:
