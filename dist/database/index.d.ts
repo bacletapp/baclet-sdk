@@ -68,6 +68,19 @@ export declare function limitToFirst(limit: number): QueryConstraint;
 export declare function limitToLast(limit: number): QueryConstraint;
 export declare function query(reference: DatabaseReference, ...constraints: QueryConstraint[]): Query;
 export declare function serverTimestamp(): Record<string, string>;
+/**
+ * Adds to a number that is in the database, so that two people who do it at once both count. Takes away
+ * with a negative number. With `min`, nothing happens if the result would be lower, and the error has
+ * status 412. Use text, such as `"0.1"`, for amounts that JavaScript cannot hold exactly.
+ */
+export declare function increment(by: number | string, options?: {
+    min?: number | string;
+}): {
+    ".sv": {
+        increment: number | string;
+        min?: number | string;
+    };
+};
 export declare function enableDatabasePersistence(storage?: Parameters<typeof enableCachePersistence>[0]): () => void;
 /**
  * Calls back when the server refuses a change that was made offline, for example because the
@@ -84,6 +97,31 @@ export declare function set(reference: DatabaseReference, value: unknown): Promi
 export declare function push(reference: DatabaseReference, value: unknown): Promise<WriteResult>;
 export declare function update(reference: DatabaseReference, value: RecordValue): Promise<WriteResult>;
 export declare function remove(reference: DatabaseReference): Promise<void>;
+export interface BatchResult {
+    /** The row of each change, in the order you made them. */
+    keys: string[];
+    /** The same request was done before, so nothing happened now. `keys` are the rows from then. */
+    repeated: boolean;
+}
+/** Several changes that happen together, or not at all. Make one with `writeBatch()`. */
+export interface WriteBatch {
+    /** Adds a row and returns its key, so that other rows of the batch can point at it. */
+    push(reference: DatabaseReference, value: RecordValue): string;
+    update(reference: DatabaseReference, value: RecordValue, options?: {
+        ifVersion?: string;
+    }): WriteBatch;
+    remove(reference: DatabaseReference): WriteBatch;
+    /** Sends the changes. Calling it again after an error is safe: they never happen twice. */
+    commit(): Promise<BatchResult>;
+}
+/**
+ * Collects up to 100 changes that happen together, or not at all. Give your own `requestId`, such as the
+ * ID of the payment or the tap, and the same request happens once for 30 days, also after the app was
+ * closed in between. A batch needs a connection: it never waits offline.
+ */
+export declare function writeBatch(database: Database, options?: {
+    requestId?: string;
+}): WriteBatch;
 export declare function runTransaction(reference: DatabaseReference, updater: (current: unknown) => unknown): Promise<WriteResult>;
 /**
  * Records that the signed-in user has seen a row, such as a chat, up to now. The time appears in

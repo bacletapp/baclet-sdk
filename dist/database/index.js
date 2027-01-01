@@ -58,6 +58,20 @@ export function query(reference, ...constraints) {
 export function serverTimestamp() {
     return { ".sv": "timestamp" };
 }
+/**
+ * Adds to a number that is in the database, so that two people who do it at once both count. Takes away
+ * with a negative number. With `min`, nothing happens if the result would be lower, and the error has
+ * status 412. Use text, such as `"0.1"`, for amounts that JavaScript cannot hold exactly.
+ */
+export function increment(by, options = {}) {
+    return { ".sv": { increment: by, ...(options.min === undefined ? {} : { min: options.min }) } };
+}
+function hasIncrement(value) {
+    return typeof value === "object" && value !== null && Object.values(value).some((field) => {
+        const marker = field?.[".sv"];
+        return typeof marker === "object" && marker !== null;
+    });
+}
 export function enableDatabasePersistence(storage) {
     const forget = enableCachePersistence(storage);
     // Changes from before the app was closed go out without waiting for something else to happen.
@@ -452,6 +466,8 @@ export async function get(reference) {
 }
 export async function set(reference, value) {
     const { collection, key } = splitReference(reference);
+    if (key && hasIncrement(value))
+        throw new BacletError("Use update() with increment(), on a row that exists.", 400);
     if (!key)
         return push(reference, value);
     const body = { path: collection, key, value };
@@ -482,6 +498,11 @@ export async function update(reference, value) {
     const { collection, key } = splitReference(reference);
     if (!key)
         throw new BacletError("update() requires a keyed reference.", 400);
+    // Sent twice, it would add twice. A batch has a request ID, so it cannot.
+    if (hasIncrement(value)) {
+        await writeBatch(reference.database).update(reference, value).commit();
+        return { key };
+    }
     const body = { path: collection, value };
     const path = `${basePath(reference.database)}/rows/${encodeURIComponent(key)}`;
     return withOfflineWrite(reference.database, reference, "PATCH", path, body, key, () => reference.database.client.dataRequest(path, {
@@ -502,6 +523,58 @@ export async function remove(reference) {
         });
         return { key };
     });
+}
+/** The waits before a batch is sent again when no answer came. */
+const BATCH_WAITS_MS = [400, 1200, 3000];
+/**
+ * Collects up to 100 changes that happen together, or not at all. Give your own `requestId`, such as the
+ * ID of the payment or the tap, and the same request happens once for 30 days, also after the app was
+ * closed in between. A batch needs a connection: it never waits offline.
+ */
+export function writeBatch(database, options = {}) {
+    const { client } = database;
+    const requestId = options.requestId ?? createKey(client);
+    const writes = [];
+    const keyed = (reference, what) => {
+        const { collection, key } = splitReference(reference);
+        if (!key)
+            throw new BacletError(`${what}() requires a keyed reference.`, 400);
+        return { path: collection, key };
+    };
+    const batch = {
+        push(reference, value) {
+            const { collection, key = "" } = splitReference(reference);
+            const chosen = key || createKey(client);
+            writes.push({ op: "add", path: collection, key: chosen, value });
+            return chosen;
+        },
+        update(reference, value, { ifVersion } = {}) {
+            writes.push({ op: "update", ...keyed(reference, "update"), value, ...(ifVersion ? { ifVersion } : {}) });
+            return batch;
+        },
+        remove(reference) {
+            writes.push({ op: "remove", ...keyed(reference, "remove") });
+            return batch;
+        },
+        async commit() {
+            if (!writes.length)
+                return { keys: [], repeated: false };
+            for (let attempt = 0;; attempt += 1) {
+                try {
+                    const { keys, repeated } = await client.dataRequest(`${basePath(database)}/batch`, { method: "POST", body: { requestId, writes } });
+                    return { keys, repeated };
+                }
+                catch (error) {
+                    // No answer does not mean that nothing happened. The request ID makes asking again safe.
+                    const silent = isNetworkError(error) || [502, 503, 504].includes(error.status);
+                    if (!silent || attempt >= BATCH_WAITS_MS.length)
+                        throw error;
+                    await new Promise((resolve) => setTimeout(resolve, BATCH_WAITS_MS[attempt]));
+                }
+            }
+        },
+    };
+    return batch;
 }
 export async function runTransaction(reference, updater) {
     for (let attempt = 0; attempt < 5; attempt += 1) {

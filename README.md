@@ -305,6 +305,22 @@ export const Product = defineModel({ name: "products", access: "public_read", wr
 
 An app that writes a protected field gets a `403` that names it. Set these fields with the secret key, or in a function that your app calls.
 
+### Change rows together, and only once
+
+A batch makes all of its changes or none. `increment()` adds to what is in the database at that moment, and with `min` nothing happens if the result would be lower (status 412). The same `requestId` is done once, so a second tap or a retry can't charge twice.
+
+```ts
+import { increment, ref, writeBatch } from "@baclet/sdk/database";
+
+const batch = writeBatch(db, { requestId: `order-${orderId}` });
+batch.update(ref(db, `products/${id}`), { stock: increment(-1, { min: 0 }) });
+const order = batch.push(ref(db, "orders"), { product: id });
+batch.push(ref(db, "entries"), { order, amount: 6900 });
+await batch.commit();
+```
+
+Use it for money, stock, bookings and points, on your server or in a function. Save amounts as whole kobo or cents. Give a model `permanent: true` and nobody can change or delete its rows, not even your server: use it for records of money.
+
 ### JSON columns
 
 Send objects and lists as they are, and read them the same way. Don't call `JSON.stringify` first.

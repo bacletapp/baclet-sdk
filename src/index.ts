@@ -108,6 +108,8 @@ export interface ModelDefinition<
   access?: TableAccess;
   /** Narrows who adds and changes rows. Left out, a table keeps what it has. */
   writes?: Writes;
+  /** Rows can be added, and nobody can change or delete them, not even your server. For records of money. A push never turns it off. */
+  permanent?: boolean;
   /** With `access: "participants"`: the field that points at the row whose participants decide. */
   participantsFrom?: Extract<keyof TFields, string>;
 }

@@ -142,6 +142,22 @@ export function serverTimestamp(): Record<string, string> {
   return { ".sv": "timestamp" };
 }
 
+/**
+ * Adds to a number that is in the database, so that two people who do it at once both count. Takes away
+ * with a negative number. With `min`, nothing happens if the result would be lower, and the error has
+ * status 412. Use text, such as `"0.1"`, for amounts that JavaScript cannot hold exactly.
+ */
+export function increment(by: number | string, options: { min?: number | string } = {}): { ".sv": { increment: number | string; min?: number | string } } {
+  return { ".sv": { increment: by, ...(options.min === undefined ? {} : { min: options.min }) } };
+}
+
+function hasIncrement(value: unknown): boolean {
+  return typeof value === "object" && value !== null && Object.values(value).some((field) => {
+    const marker = (field as { ".sv"?: unknown } | null)?.[".sv"];
+    return typeof marker === "object" && marker !== null;
+  });
+}
+
 export function enableDatabasePersistence(
   storage?: Parameters<typeof enableCachePersistence>[0],
 ): () => void {
@@ -564,6 +580,7 @@ export async function set(
   value: unknown,
 ): Promise<WriteResult> {
   const { collection, key } = splitReference(reference);
+  if (key && hasIncrement(value)) throw new BacletError("Use update() with increment(), on a row that exists.", 400);
   if (!key) return push(reference, value);
 
   const body = { path: collection, key, value };
@@ -614,6 +631,12 @@ export async function update(
   const { collection, key } = splitReference(reference);
   if (!key) throw new BacletError("update() requires a keyed reference.", 400);
 
+  // Sent twice, it would add twice. A batch has a request ID, so it cannot.
+  if (hasIncrement(value)) {
+    await writeBatch(reference.database).update(reference, value).commit();
+    return { key };
+  }
+
   const body = { path: collection, value };
   const path = `${basePath(reference.database)}/rows/${encodeURIComponent(key)}`;
 
@@ -654,6 +677,73 @@ export async function remove(reference: DatabaseReference): Promise<void> {
       return { key };
     },
   );
+}
+
+export interface BatchResult {
+  /** The row of each change, in the order you made them. */
+  keys: string[];
+  /** The same request was done before, so nothing happened now. `keys` are the rows from then. */
+  repeated: boolean;
+}
+
+/** Several changes that happen together, or not at all. Make one with `writeBatch()`. */
+export interface WriteBatch {
+  /** Adds a row and returns its key, so that other rows of the batch can point at it. */
+  push(reference: DatabaseReference, value: RecordValue): string;
+  update(reference: DatabaseReference, value: RecordValue, options?: { ifVersion?: string }): WriteBatch;
+  remove(reference: DatabaseReference): WriteBatch;
+  /** Sends the changes. Calling it again after an error is safe: they never happen twice. */
+  commit(): Promise<BatchResult>;
+}
+
+/** The waits before a batch is sent again when no answer came. */
+const BATCH_WAITS_MS = [400, 1200, 3000];
+
+/**
+ * Collects up to 100 changes that happen together, or not at all. Give your own `requestId`, such as the
+ * ID of the payment or the tap, and the same request happens once for 30 days, also after the app was
+ * closed in between. A batch needs a connection: it never waits offline.
+ */
+export function writeBatch(database: Database, options: { requestId?: string } = {}): WriteBatch {
+  const { client } = database;
+  const requestId = options.requestId ?? createKey(client);
+  const writes: Record<string, unknown>[] = [];
+  const keyed = (reference: DatabaseReference, what: string) => {
+    const { collection, key } = splitReference(reference);
+    if (!key) throw new BacletError(`${what}() requires a keyed reference.`, 400);
+    return { path: collection, key };
+  };
+  const batch: WriteBatch = {
+    push(reference, value) {
+      const { collection, key = "" } = splitReference(reference);
+      const chosen = key || createKey(client);
+      writes.push({ op: "add", path: collection, key: chosen, value });
+      return chosen;
+    },
+    update(reference, value, { ifVersion } = {}) {
+      writes.push({ op: "update", ...keyed(reference, "update"), value, ...(ifVersion ? { ifVersion } : {}) });
+      return batch;
+    },
+    remove(reference) {
+      writes.push({ op: "remove", ...keyed(reference, "remove") });
+      return batch;
+    },
+    async commit() {
+      if (!writes.length) return { keys: [], repeated: false };
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const { keys, repeated } = await client.dataRequest<BatchResult>(`${basePath(database)}/batch`, { method: "POST", body: { requestId, writes } });
+          return { keys, repeated };
+        } catch (error) {
+          // No answer does not mean that nothing happened. The request ID makes asking again safe.
+          const silent = isNetworkError(error) || [502, 503, 504].includes((error as BacletError).status);
+          if (!silent || attempt >= BATCH_WAITS_MS.length) throw error;
+          await new Promise((resolve) => setTimeout(resolve, BATCH_WAITS_MS[attempt]));
+        }
+      }
+    },
+  };
+  return batch;
 }
 
 export async function runTransaction(
